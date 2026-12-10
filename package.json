@@ -1,0 +1,30 @@
+{
+  "name": "tsalongs",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "npm run typecheck && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit && tsc -p worker/tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "sync:charset": "node scripts/sync-charset.mjs",
+    "seed:probe": "node scripts/probe-seeds.ts",
+    "seed:compile": "node scripts/compile-seed-sql.ts",
+    "seed:check": "node scripts/compile-seed-sql.ts --check",
+    "preset:compile": "node scripts/compile-preset-sql.ts"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261207.1",
+    "@types/node": "^26.6.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.4",
+    "vitest": "^5.0.5",
+    "wrangler": "^4.171.1"
+  }
+}

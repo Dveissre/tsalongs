@@ -1,0 +1,7 @@
+# Copy to worker/.dev.vars for local wrangler dev (never commit .dev.vars)
+DEEPSEEK_API_KEY=sk-your-deepseek-subkey
+SESSION_SECRET=replace-with-random-32-byte-hex
+ADMIN_SECRET=replace-with-your-admin-passcode
+TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA
+ALLOW_DEV_BYPASS_TURNSTILE=true
+ALLOWED_ORIGINS=https://dveissre.github.io,http://127.0.0.1:5190,http://localhost:5190

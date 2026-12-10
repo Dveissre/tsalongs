@@ -1,0 +1,1774 @@
+import "./admin.css";
+import type {
+  AdminCharInfoResponse,
+  AdminDraftResponse,
+  AdminFlavorUpdateResponse,
+  AdminLookupResponse,
+  AdminOverrideRequest,
+  AdminOverrideResponse,
+  AdminRankedCandidate,
+  AdminRerollResponse,
+  AdminReverseCandidate,
+  AdminReverseRerollResponse,
+  AdminSynthesisTreeNode,
+  AdminVerifyResponse,
+  ApiErrorResponse,
+} from "../../shared/protocol.ts";
+import { TONGYONG_TOTAL_COUNT, getTongyongIndex } from "../../shared/tongyong-charset.ts";
+import { API_BASE_URL } from "../config.ts";
+import {
+  loadSavedTreeBoardHeight,
+  mountSynthesisTreeWidget,
+  type SynthesisEdgeInfo,
+  type TreeOrientation,
+} from "../ui/synthesis-tree.ts";
+import { applyTheme, cycleTheme, loadSavedTheme } from "../ui/theme.ts";
+
+applyTheme(loadSavedTheme(), false);
+
+const ADMIN_KEY_STORAGE = "tsalongs:admin:key";
+const ADMIN_PRIMARY_URL_STORAGE = "tsalongs:admin:primary-url";
+const ADMIN_REMOTE_URL_STORAGE = "tsalongs:admin:remote-url";
+const ADMIN_REMOTE_KEY_STORAGE = "tsalongs:admin:remote-key";
+const ADMIN_SYNC_REMOTE_STORAGE = "tsalongs:admin:sync-remote";
+
+const DEFAULT_REMOTE_URL = "https://tsalongs-api.fukurei.dev";
+const QUICK_CHARS = ["人", "家", "心", "手", "女", "口", "言", "的", "谏", "淼"];
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatTime(ts: number | null): string {
+  if (!ts) return "—";
+  try {
+    return new Date(ts).toLocaleString("zh-CN", { hour12: false });
+  } catch {
+    return String(ts);
+  }
+}
+
+async function adminPost<T>(
+  baseUrl: string,
+  path: string,
+  adminKey: string,
+  body: unknown
+): Promise<T> {
+  const cleanBase = baseUrl.trim().replace(/\/+$/, "");
+  const res = await fetch(`${cleanBase}${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Admin-Key": adminKey.trim(),
+    },
+    body: JSON.stringify(body),
+  });
+  const data = (await res.json().catch(() => null)) as T | ApiErrorResponse | null;
+  if (!res.ok || !data) {
+    const err = data as ApiErrorResponse | null;
+    const targetTag = cleanBase || "本地代理 (/api)";
+    const baseMsg = err?.error ?? `请求失败（HTTP ${res.status}）`;
+    const deployHint =
+      res.status === 404 && cleanBase
+        ? "（该远端 Worker 尚未部署此新接口，请先执行 wrangler deploy，或勾选本地后端）"
+        : "";
+    throw new Error(`[${targetTag}] ${baseMsg}${deployHint}`);
+  }
+  return data as T;
+}
+
+class AdminStandaloneApp {
+  private root: HTMLElement;
+  private adminKey = sessionStorage.getItem(ADMIN_KEY_STORAGE) ?? "";
+  private primaryBaseUrl = localStorage.getItem(ADMIN_PRIMARY_URL_STORAGE) ?? API_BASE_URL;
+  private verifyInfo: AdminVerifyResponse | null = null;
+  private activeTab: "char" | "recipe" = "char";
+  private routeView: "visual" | "outline" | "steps" = "visual";
+  private treeOrientation: TreeOrientation = "h";
+  private treeExpandDup = false;
+  private treeZoom: number | undefined = undefined;
+  private treeBoardHeight = loadSavedTreeBoardHeight(480);
+  private charHistory: string[] = [];
+  private charHistoryIndex = -1;
+  private currentCharInfo: AdminCharInfoResponse | null = null;
+  private reverseCandidates: AdminReverseCandidate[] = [];
+  private reverseFilteredCount = 0;
+  private selectedReverseRank: number | null = null;
+  private candidates: AdminRankedCandidate[] = [];
+  private recipeReverseCandidates: AdminReverseCandidate[] = [];
+  private recipeReverseTarget = "";
+  private busy = false;
+
+  private pendingChar = "";
+  private pendingPairA = "";
+  private pendingPairB = "";
+
+  constructor(root: HTMLElement) {
+    this.root = root;
+    const params = new URLSearchParams(window.location.search);
+    const qChar = (params.get("char") ?? "").trim();
+    const qA = (params.get("a") ?? "").trim();
+    const qB = (params.get("b") ?? "").trim();
+    if (qA && qB) {
+      this.activeTab = "recipe";
+      this.pendingPairA = qA;
+      this.pendingPairB = qB;
+    } else if (qChar) {
+      this.activeTab = "char";
+      this.pendingChar = qChar;
+    }
+  }
+
+  async init(): Promise<void> {
+    if (this.adminKey) {
+      this.renderGate("正在校验已保存的管理员口令…", false, true);
+      try {
+        this.verifyInfo = await adminPost<AdminVerifyResponse>(
+          this.primaryBaseUrl,
+          "/api/admin/verify",
+          this.adminKey,
+          {}
+        );
+        this.renderDashboard();
+        this.runPendingQuery();
+        return;
+      } catch (err) {
+        this.adminKey = "";
+        sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+        const msg = err instanceof Error ? err.message : "已保存口令失效，请重新输入。";
+        this.renderGate(msg, true, false);
+        return;
+      }
+    }
+    this.renderGate("", false, false);
+  }
+
+  private el<T extends HTMLElement>(selector: string): T | null {
+    return this.root.querySelector<T>(selector);
+  }
+
+  private renderGate(message = "", isError = false, checking = false): void {
+    const defaultLabel = API_BASE_URL || "当前本地后端 (/api)";
+    this.root.innerHTML = `
+      <header class="admin-topbar">
+        <div id="admin-brand-trigger" class="admin-brand" style="cursor:pointer" title="单击切换主题（浅色 / 深色 / 高对比度）">
+          <span class="admin-brand-zh">沮诵</span>
+          <span class="admin-brand-tag">后台门禁</span>
+        </div>
+        <div class="admin-topbar-right">
+          <a class="btn btn-sm" href="./">返回主站</a>
+        </div>
+      </header>
+      <main class="gate-wrap">
+        <form id="gate-form" class="gate-card">
+          <div>
+            <h1 class="gate-title">管理台口令验证</h1>
+            <p class="gate-desc">请输入后端配置的管理员口令（ADMIN_SECRET），验证通过后方可进入单字查询与配方覆写面板。</p>
+          </div>
+          <label class="field">
+            <span>管理员口令</span>
+            <input id="gate-key" class="input" type="password" placeholder="输入口令后回车" autocomplete="current-password" ${checking ? "disabled" : ""} />
+          </label>
+          <div class="gate-advanced">
+            <label class="field">
+              <span>主管理后端地址（留空默认：${escapeHtml(defaultLabel)}）</span>
+              <input id="gate-url" class="input" type="url" value="${escapeHtml(this.primaryBaseUrl)}" placeholder="${escapeHtml(DEFAULT_REMOTE_URL)}" ${checking ? "disabled" : ""} />
+            </label>
+          </div>
+          <div id="gate-msg" class="gate-error" style="${isError ? "" : "color:var(--ink-muted)"}">${escapeHtml(message)}</div>
+          <button id="gate-submit" class="btn btn-primary" type="submit" ${checking ? "disabled" : ""}>
+            ${checking ? "校验中…" : "验证并进入后台"}
+          </button>
+        </form>
+      </main>
+    `;
+
+    const form = this.el<HTMLFormElement>("#gate-form");
+    const keyInput = this.el<HTMLInputElement>("#gate-key");
+    const urlInput = this.el<HTMLInputElement>("#gate-url");
+    if (!checking) keyInput?.focus();
+    this.el<HTMLDivElement>("#admin-brand-trigger")?.addEventListener("click", () => {
+      cycleTheme();
+    });
+
+    form?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const key = (keyInput?.value ?? "").trim();
+      const baseUrl = (urlInput?.value ?? "").trim().replace(/\/+$/, "");
+      const msgEl = this.el<HTMLDivElement>("#gate-msg");
+      const btn = this.el<HTMLButtonElement>("#gate-submit");
+      if (!key) {
+        if (msgEl) {
+          msgEl.style.color = "var(--accent-cinnabar)";
+          msgEl.textContent = "请输入管理员口令。";
+        }
+        return;
+      }
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "校验中…";
+      }
+      if (msgEl) {
+        msgEl.style.color = "var(--ink-muted)";
+        msgEl.textContent = "正在连接后端校验口令…";
+      }
+      try {
+        const info = await adminPost<AdminVerifyResponse>(baseUrl, "/api/admin/verify", key, {});
+        this.adminKey = key;
+        this.primaryBaseUrl = baseUrl;
+        this.verifyInfo = info;
+        sessionStorage.setItem(ADMIN_KEY_STORAGE, key);
+        localStorage.setItem(ADMIN_PRIMARY_URL_STORAGE, baseUrl);
+        this.renderDashboard();
+        this.runPendingQuery();
+      } catch (err) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "验证并进入后台";
+        }
+        if (msgEl) {
+          msgEl.style.color = "var(--accent-cinnabar)";
+          msgEl.textContent = err instanceof Error ? err.message : "口令验证失败。";
+        }
+        keyInput?.focus();
+        keyInput?.select();
+      }
+    });
+  }
+
+  private renderDashboard(): void {
+    const info = this.verifyInfo;
+    const primaryLabel = this.primaryBaseUrl || "本地代理 (/api)";
+    const savedRemoteUrl = localStorage.getItem(ADMIN_REMOTE_URL_STORAGE) ?? DEFAULT_REMOTE_URL;
+    const savedRemoteKey = sessionStorage.getItem(ADMIN_REMOTE_KEY_STORAGE) ?? "";
+    const savedSyncRemote = localStorage.getItem(ADMIN_SYNC_REMOTE_STORAGE) === "1";
+
+    this.root.innerHTML = `
+      <header class="admin-topbar">
+        <div id="admin-brand-trigger" class="admin-brand" style="cursor:pointer" title="单击切换主题（浅色 / 深色 / 高对比度）">
+          <span class="admin-brand-zh">沮诵</span>
+          <span class="admin-brand-tag">管理后台</span>
+        </div>
+        <div class="admin-topbar-right">
+          <span id="top-stats-chip" class="admin-stat-chip">
+            已发现 ${info?.totalDiscovered ?? 0} · 实盘 ${info?.totalRecipes ?? 0} · 预设 ${info?.totalPresets ?? 0}
+          </span>
+          <span class="admin-stat-chip" title="当前主管理后端">${escapeHtml(primaryLabel)}</span>
+          <a class="btn btn-sm" href="./">返回主站</a>
+          <button id="logout-btn" class="btn btn-sm btn-danger" type="button">锁定退出</button>
+        </div>
+      </header>
+
+      <main class="admin-main">
+        <div class="tab-bar">
+          <div class="tab-group" role="tablist">
+            <button id="tab-char-btn" class="tab-btn${this.activeTab === "char" ? " is-active" : ""}" type="button" role="tab">单字档案与合成树</button>
+            <button id="tab-recipe-btn" class="tab-btn${this.activeTab === "recipe" ? " is-active" : ""}" type="button" role="tab">配方管理与覆写</button>
+          </div>
+          <button id="refresh-stats-btn" class="btn btn-sm" type="button">刷新库统计</button>
+        </div>
+
+        <!-- ==================== TAB 1: CHAR INSPECTOR ==================== -->
+        <section id="pane-char" style="${this.activeTab === "char" ? "" : "display:none"}" class="pane-wrap">
+          <div class="panel-card">
+            <h2 class="panel-card-title">单字信息查询</h2>
+            <form id="char-search-form" class="row">
+              <input id="char-query-input" class="input input-char" maxlength="2" placeholder="字" value="${escapeHtml(this.pendingChar || this.currentCharInfo?.char || "")}" />
+              <button id="char-query-btn" class="btn btn-primary" type="submit">查询单字</button>
+              <div class="quick-chips">
+                <span>快捷：</span>
+                ${QUICK_CHARS.map((c) => `<button class="char-chip" type="button" data-quick-char="${c}">${c}</button>`).join("")}
+              </div>
+            </form>
+            <div id="char-feedback" class="feedback"></div>
+            <div id="char-history-bar" class="char-history-bar" style="display:none"></div>
+          </div>
+
+          <div id="char-result-container" style="margin-top:16px;display:flex;flex-direction:column;gap:16px;"></div>
+        </section>
+
+        <!-- ==================== TAB 2: RECIPE MANAGER ==================== -->
+        <section id="pane-recipe" style="${this.activeTab === "recipe" ? "" : "display:none"}" class="pane-wrap">
+          <div class="panel-card">
+            <h2 class="panel-card-title">目标后端配置</h2>
+            <div class="row">
+              <label class="check-label">
+                <input id="admin-target-local" type="checkbox" checked />
+                <span>覆写主后端（${escapeHtml(primaryLabel)}）</span>
+              </label>
+              <label class="check-label">
+                <input id="admin-target-remote" type="checkbox" ${savedSyncRemote ? "checked" : ""} />
+                <span>同时覆写第二后端（如线上 Worker）</span>
+              </label>
+            </div>
+            <div id="admin-remote-box" class="remote-box" style="${savedSyncRemote ? "" : "display:none"}">
+              <label class="field grow">
+                <span>第二后端 Worker 地址</span>
+                <input id="admin-remote-url" class="input" type="url" value="${escapeHtml(savedRemoteUrl)}" placeholder="${escapeHtml(DEFAULT_REMOTE_URL)}" />
+              </label>
+              <label class="field grow">
+                <span>第二后端口令（留空复用当前口令）</span>
+                <input id="admin-remote-key" class="input" type="password" value="${escapeHtml(savedRemoteKey)}" placeholder="可留空" autocomplete="off" />
+              </label>
+            </div>
+          </div>
+
+          <div class="panel-card" style="margin-top:16px;">
+            <h2 class="panel-card-title">配方查询与 AI 重跑</h2>
+            <div class="row">
+              <input id="admin-char-a" class="input input-char" maxlength="2" placeholder="甲" value="${escapeHtml(this.pendingPairA)}" />
+              <span style="font-size:18px;font-weight:700;color:var(--ink-muted)">+</span>
+              <input id="admin-char-b" class="input input-char" maxlength="2" placeholder="乙" value="${escapeHtml(this.pendingPairB)}" />
+              <button id="admin-lookup-btn" class="btn" type="button">查当前</button>
+              <button id="admin-reroll-btn" class="btn btn-primary" type="button">正向重跑 AI</button>
+            </div>
+            <div id="admin-current-info" class="status-box">输入两个通规汉字后，可查询当前实盘/预设缓存或正向重跑 AI 候选。</div>
+            <div id="admin-candidates" class="cand-grid"></div>
+
+            <div style="border-top:1px dashed var(--line-subtle);padding-top:12px;margin-top:4px;display:flex;flex-direction:column;gap:10px;">
+              <div class="row">
+                <span style="font-size:12px;color:var(--ink-muted);font-weight:600;">反向配方重跑：</span>
+                <input id="admin-rev-target" class="input input-char" style="width:48px;height:36px;font-size:18px;" maxlength="2" placeholder="字" />
+                <button id="admin-rev-lookup-btn" class="btn" type="button">查当前</button>
+                <button id="admin-rev-reroll-btn" class="btn btn-jade" type="button">反向重跑 AI 拆解</button>
+              </div>
+              <div id="admin-rev-info" class="status-box">输入目标单字后，可点「查当前」查看全部现有入边配方，或点「反向重跑 AI 拆解」获取未占用的新拆解顺位。</div>
+              <div id="admin-rev-candidates" class="cand-grid"></div>
+            </div>
+          </div>
+
+          <div class="panel-card" style="margin-top:16px;">
+            <h2 class="panel-card-title">覆写编辑</h2>
+            <div class="status-box" style="font-size:12px;">
+              说明：覆写有结果配方将写入<strong>隐藏预设表（preset_recipes）</strong>并清除旧实盘缓存，<strong>不会提前标记全服已解锁</strong>；首位玩家合成该组合时仍正常触发「始制」与四字风味生成。
+            </div>
+            <div class="row">
+              <label class="field" style="width:100px">
+                <span>新结果单字</span>
+                <input id="admin-result" class="input input-char" style="width:76px;height:38px;font-size:18px;" maxlength="2" placeholder="单字" />
+              </label>
+              <label class="check-label" style="margin-top:16px;">
+                <input id="admin-set-null" type="checkbox" />
+                <span>设为无果</span>
+              </label>
+              <button id="admin-draft-btn" class="btn" style="margin-top:16px;" type="button">AI 代写备注与风味</button>
+            </div>
+            <div class="row">
+              <label class="field grow">
+                <span>思路备注（白话 6–16 字）</span>
+                <input id="admin-reason" class="input" maxlength="24" placeholder="说明由两字推出该字的联想逻辑" />
+              </label>
+            </div>
+            <div class="row">
+              <label class="field" style="width:170px">
+                <span>单字风味（4 字）</span>
+                <input id="admin-flavor" class="input" maxlength="8" placeholder="恰好四字" />
+              </label>
+              <label class="check-label" style="margin-top:16px;">
+                <input id="admin-overwrite-flavor" type="checkbox" />
+                <span>强制覆盖该字已有风味</span>
+              </label>
+            </div>
+            <div id="admin-feedback" class="feedback"></div>
+            <div class="row">
+              <button id="admin-apply-btn" class="btn btn-primary" type="button">覆写所选后端</button>
+              <button id="admin-delete-btn" class="btn btn-danger" type="button">删除此缓存</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    `;
+
+    this.bindDashboardEvents();
+    this.renderCharHistoryBar();
+    if (this.currentCharInfo) {
+      this.renderCharInfo(this.currentCharInfo);
+    }
+  }
+
+  private bindDashboardEvents(): void {
+    this.el<HTMLDivElement>("#admin-brand-trigger")?.addEventListener("click", () => {
+      cycleTheme();
+      if (this.currentCharInfo && this.routeView === "visual") {
+        this.renderCharInfo(this.currentCharInfo);
+      }
+    });
+
+    this.el<HTMLButtonElement>("#logout-btn")?.addEventListener("click", () => {
+      this.adminKey = "";
+      this.verifyInfo = null;
+      this.currentCharInfo = null;
+      sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+      this.renderGate("已锁定退出，请重新输入口令。", false, false);
+    });
+
+    this.el<HTMLButtonElement>("#refresh-stats-btn")?.addEventListener("click", () => {
+      void this.refreshVerifyStats();
+    });
+
+    this.el<HTMLButtonElement>("#tab-char-btn")?.addEventListener("click", () => this.switchTab("char"));
+    this.el<HTMLButtonElement>("#tab-recipe-btn")?.addEventListener("click", () => this.switchTab("recipe"));
+
+    // Tab 1 events
+    this.el<HTMLFormElement>("#char-search-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const ch = (this.el<HTMLInputElement>("#char-query-input")?.value ?? "").trim();
+      void this.lookupChar(ch);
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-quick-char]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const ch = btn.dataset.quickChar ?? "";
+        const input = this.el<HTMLInputElement>("#char-query-input");
+        if (input) input.value = ch;
+        void this.lookupChar(ch);
+      });
+    });
+
+    // Tab 2 events
+    const remoteCheck = this.el<HTMLInputElement>("#admin-target-remote");
+    const remoteBox = this.el<HTMLDivElement>("#admin-remote-box");
+    const remoteUrlInput = this.el<HTMLInputElement>("#admin-remote-url");
+    const remoteKeyInput = this.el<HTMLInputElement>("#admin-remote-key");
+    const setNullCheck = this.el<HTMLInputElement>("#admin-set-null");
+    const resultInput = this.el<HTMLInputElement>("#admin-result");
+
+    remoteCheck?.addEventListener("change", () => {
+      if (remoteBox) remoteBox.style.display = remoteCheck.checked ? "flex" : "none";
+      localStorage.setItem(ADMIN_SYNC_REMOTE_STORAGE, remoteCheck.checked ? "1" : "0");
+    });
+    remoteUrlInput?.addEventListener("input", () => {
+      localStorage.setItem(ADMIN_REMOTE_URL_STORAGE, remoteUrlInput.value.trim());
+    });
+    remoteKeyInput?.addEventListener("input", () => {
+      sessionStorage.setItem(ADMIN_REMOTE_KEY_STORAGE, remoteKeyInput.value.trim());
+    });
+    setNullCheck?.addEventListener("change", () => {
+      if (resultInput) {
+        resultInput.disabled = setNullCheck.checked;
+        if (setNullCheck.checked) resultInput.value = "";
+      }
+    });
+
+    this.el<HTMLButtonElement>("#admin-lookup-btn")?.addEventListener("click", () => void this.handleLookup());
+    this.el<HTMLButtonElement>("#admin-reroll-btn")?.addEventListener("click", () => void this.handleReroll());
+    this.el<HTMLButtonElement>("#admin-rev-lookup-btn")?.addEventListener("click", () => void this.handleRecipeReverseLookup());
+    this.el<HTMLButtonElement>("#admin-rev-reroll-btn")?.addEventListener("click", () => void this.handleRecipeReverseReroll());
+    this.el<HTMLButtonElement>("#admin-draft-btn")?.addEventListener("click", () => void this.handleDraft());
+
+    this.el<HTMLInputElement>("#admin-rev-target")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        void this.handleRecipeReverseLookup();
+      }
+    });
+    this.el<HTMLButtonElement>("#admin-apply-btn")?.addEventListener("click", () => void this.handleOverride(false));
+    this.el<HTMLButtonElement>("#admin-delete-btn")?.addEventListener("click", () => void this.handleOverride(true));
+  }
+
+  private runPendingQuery(): void {
+    if (this.pendingPairA && this.pendingPairB) {
+      this.switchTab("recipe");
+      const aEl = this.el<HTMLInputElement>("#admin-char-a");
+      const bEl = this.el<HTMLInputElement>("#admin-char-b");
+      if (aEl) aEl.value = this.pendingPairA;
+      if (bEl) bEl.value = this.pendingPairB;
+      this.pendingPairA = "";
+      this.pendingPairB = "";
+      void this.handleLookup();
+      return;
+    }
+    if (this.pendingChar) {
+      const ch = this.pendingChar;
+      this.pendingChar = "";
+      void this.lookupChar(ch);
+    }
+  }
+
+  private switchTab(tab: "char" | "recipe"): void {
+    this.activeTab = tab;
+    this.el("#tab-char-btn")?.classList.toggle("is-active", tab === "char");
+    this.el("#tab-recipe-btn")?.classList.toggle("is-active", tab === "recipe");
+    const paneChar = this.el<HTMLElement>("#pane-char");
+    const paneRecipe = this.el<HTMLElement>("#pane-recipe");
+    if (paneChar) paneChar.style.display = tab === "char" ? "" : "none";
+    if (paneRecipe) paneRecipe.style.display = tab === "recipe" ? "" : "none";
+  }
+
+  private async refreshVerifyStats(): Promise<void> {
+    try {
+      this.verifyInfo = await adminPost<AdminVerifyResponse>(
+        this.primaryBaseUrl,
+        "/api/admin/verify",
+        this.adminKey,
+        {}
+      );
+      const chip = this.el<HTMLSpanElement>("#top-stats-chip");
+      if (chip) {
+        chip.textContent = `已发现 ${this.verifyInfo.totalDiscovered} · 实盘 ${this.verifyInfo.totalRecipes} · 预设 ${this.verifyInfo.totalPresets}`;
+      }
+    } catch {
+      // Ignore transient refresh failures
+    }
+  }
+
+  // ==================== TAB 1: CHAR INSPECTOR ====================
+  private setCharFeedback(text: string, isError = false): void {
+    const el = this.el<HTMLDivElement>("#char-feedback");
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle("is-error", isError);
+  }
+
+  private renderCharHistoryBar(): void {
+    const bar = this.el<HTMLDivElement>("#char-history-bar");
+    if (!bar) return;
+    if (this.charHistory.length <= 1) {
+      bar.style.display = "none";
+      bar.innerHTML = "";
+      return;
+    }
+    const canBack = this.charHistoryIndex > 0;
+    const canForward = this.charHistoryIndex < this.charHistory.length - 1;
+    const maxVisible = 12;
+    const startIdx = Math.max(0, this.charHistory.length - maxVisible);
+    const crumbs = this.charHistory
+      .slice(startIdx)
+      .map((ch, offset) => {
+        const idx = startIdx + offset;
+        const isCurrent = idx === this.charHistoryIndex;
+        const sep = offset > 0 ? `<span>›</span>` : "";
+        return `${sep}<button class="history-crumb${isCurrent ? " is-current" : ""}" type="button" data-admin-hist="${idx}" ${isCurrent ? "disabled" : ""}>${escapeHtml(ch)}</button>`;
+      })
+      .join("");
+
+    bar.style.display = "flex";
+    bar.innerHTML = `
+      <button id="admin-hist-back" class="btn btn-sm" type="button" ${canBack ? "" : "disabled"}>← 返回</button>
+      <button id="admin-hist-fwd" class="btn btn-sm" type="button" ${canForward ? "" : "disabled"}>前进 →</button>
+      <div class="history-crumbs">${startIdx > 0 ? "<span>…</span>" : ""}${crumbs}</div>
+    `;
+
+    bar.querySelector<HTMLButtonElement>("#admin-hist-back")?.addEventListener("click", () => {
+      if (this.charHistoryIndex > 0) {
+        const idx = this.charHistoryIndex - 1;
+        void this.lookupChar(this.charHistory[idx], { historyMode: "jump", jumpIndex: idx });
+      }
+    });
+    bar.querySelector<HTMLButtonElement>("#admin-hist-fwd")?.addEventListener("click", () => {
+      if (this.charHistoryIndex < this.charHistory.length - 1) {
+        const idx = this.charHistoryIndex + 1;
+        void this.lookupChar(this.charHistory[idx], { historyMode: "jump", jumpIndex: idx });
+      }
+    });
+    bar.querySelectorAll<HTMLButtonElement>("[data-admin-hist]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.adminHist);
+        if (Number.isInteger(idx) && idx >= 0 && idx < this.charHistory.length && idx !== this.charHistoryIndex) {
+          void this.lookupChar(this.charHistory[idx], { historyMode: "jump", jumpIndex: idx });
+        }
+      });
+    });
+  }
+
+  private async lookupChar(
+    rawChar: string,
+    opts?: { historyMode?: "push" | "jump"; jumpIndex?: number }
+  ): Promise<void> {
+    const ch = rawChar.trim();
+    if (!ch) {
+      this.setCharFeedback("请输入一个汉字。", true);
+      return;
+    }
+    const btn = this.el<HTMLButtonElement>("#char-query-btn");
+    if (btn) btn.disabled = true;
+    this.setCharFeedback(`正在实时计算「${ch}」的层数与合成树…`);
+
+    try {
+      const data = await adminPost<AdminCharInfoResponse>(
+        this.primaryBaseUrl,
+        "/api/admin/char",
+        this.adminKey,
+        { char: ch }
+      );
+      this.currentCharInfo = data;
+      this.treeZoom = undefined;
+      this.reverseCandidates = [];
+      this.reverseFilteredCount = 0;
+      this.selectedReverseRank = null;
+
+      if (opts?.historyMode === "jump" && typeof opts.jumpIndex === "number") {
+        this.charHistoryIndex = Math.max(0, Math.min(this.charHistory.length - 1, opts.jumpIndex));
+      } else if (this.charHistory[this.charHistoryIndex] !== data.char) {
+        this.charHistory = this.charHistory.slice(0, this.charHistoryIndex + 1);
+        this.charHistory.push(data.char);
+        if (this.charHistory.length > 30) {
+          this.charHistory = this.charHistory.slice(this.charHistory.length - 30);
+        }
+        this.charHistoryIndex = this.charHistory.length - 1;
+      }
+
+      const input = this.el<HTMLInputElement>("#char-query-input");
+      if (input) input.value = data.char;
+      this.renderCharHistoryBar();
+      this.renderCharInfo(data);
+      this.setCharFeedback(
+        data.reachable
+          ? `查询完成：「${data.char}」当前处于第 ${data.depth} 层，最短路线共 ${data.steps.length} 步。`
+          : `警告：「${data.char}」当前从五行不可达！`,
+        !data.reachable
+      );
+    } catch (err) {
+      this.setCharFeedback(err instanceof Error ? err.message : "单字查询失败。", true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  private buildAdminEdgeMap(info: AdminCharInfoResponse): Map<string, SynthesisEdgeInfo> {
+    const map = new Map<string, SynthesisEdgeInfo>();
+    for (const s of info.steps) {
+      map.set(s.result, {
+        pairKey: s.pairKey,
+        a: s.a,
+        b: s.b,
+        result: s.result,
+        reason: s.reason,
+        depth: s.depth,
+        source: s.source,
+        fromLive: s.fromLive,
+      });
+    }
+    return map;
+  }
+
+  private renderTreeHtml(node: AdminSynthesisTreeNode, isRoot = false): string {
+    const rowCls = [
+      "tree-node-row",
+      isRoot ? "is-root" : "",
+      node.isStarter ? "is-starter" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    const sourceBadge = node.isStarter
+      ? `<span class="badge badge-live">五行本元</span>`
+      : node.fromLive
+        ? `<span class="badge badge-live">实盘 · ${escapeHtml(node.source || "live")}</span>`
+        : `<span class="badge badge-preset">预设 · ${escapeHtml((node.source || "").replace(/^preset:/, "") || "preset")}</span>`;
+
+    const pairParts = node.pairKey ? node.pairKey.split("|") : [];
+    const editBtn =
+      pairParts.length === 2
+        ? `<button class="tree-edit-link" type="button" data-jump-a="${escapeHtml(pairParts[0])}" data-jump-b="${escapeHtml(pairParts[1])}">改配方</button>`
+        : "";
+
+    const formulaHint =
+      pairParts.length === 2
+        ? `<span class="tree-reason">← ${escapeHtml(pairParts[0])} + ${escapeHtml(pairParts[1])}${node.reason ? `（${escapeHtml(node.reason)}）` : ""}</span>`
+        : "";
+
+    const refHint = node.refOnly ? `<span class="tree-ref">↗ 同上已展开</span>` : "";
+
+    let childrenHtml = "";
+    if (node.children && node.children.length === 2) {
+      childrenHtml = `
+        <ul class="tree-list">
+          ${this.renderTreeHtml(node.children[0], false)}
+          ${this.renderTreeHtml(node.children[1], false)}
+        </ul>
+      `;
+    }
+
+    return `
+      <li class="tree-item">
+        <div class="${rowCls}">
+          <span class="tree-depth">D${node.depth}</span>
+          <button class="tree-char-btn" type="button" data-drill-char="${escapeHtml(node.char)}">${escapeHtml(node.char)}</button>
+          ${sourceBadge}
+          ${formulaHint}
+          ${refHint}
+          ${editBtn}
+        </div>
+        ${childrenHtml}
+      </li>
+    `;
+  }
+
+  private renderCharInfo(info: AdminCharInfoResponse): void {
+    const container = this.el<HTMLDivElement>("#char-result-container");
+    if (!container) return;
+
+    const tyIdx = getTongyongIndex(info.char);
+    const tyNum = tyIdx <= TONGYONG_TOTAL_COUNT ? `#${String(tyIdx).padStart(4, "0")}` : "—";
+    const levelLabel = info.level ? `${["", "一级", "二级", "三级"][info.level]} · ${tyNum}` : "非通规字";
+    const depthText = info.reachable
+      ? info.isStarter
+        ? "第 0 层（五行本元）"
+        : `第 ${info.depth} 层（共 ${info.steps.length} 前置步）`
+      : "当前不可达";
+
+    let routeContent = "";
+    const useVisualWidget = !info.isStarter && info.reachable && this.routeView === "visual";
+    if (!info.reachable) {
+      routeContent = `<div class="status-box" style="border-color:var(--accent-cinnabar);color:var(--accent-cinnabar);">当前有效配方图（实盘 + 预设）中不存在从「金木水火土」到「${escapeHtml(info.char)}」的连通路径，请检查下方入边或前往配方管理补建。</div>`;
+    } else if (info.isStarter) {
+      routeContent = `<div class="status-box">「${escapeHtml(info.char)}」为初始五行本元，位于第 0 层，无需前置合成。</div>`;
+    } else if (useVisualWidget) {
+      routeContent = `<div id="admin-stree-host"></div>`;
+    } else if (this.routeView === "outline" && info.tree) {
+      routeContent = `<div class="tree-root"><ul class="tree-list">${this.renderTreeHtml(info.tree, true)}</ul></div>`;
+    } else {
+      routeContent = `
+        <div style="overflow-x:auto;">
+          <table class="steps-table">
+            <thead>
+              <tr>
+                <th style="width:54px;">层级</th>
+                <th style="width:130px;">合成步骤</th>
+                <th>思路备注</th>
+                <th style="width:135px;">来源</th>
+                <th style="width:66px;">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${info.steps
+                .map(
+                  (s) => `
+                <tr>
+                  <td><strong>D${s.depth}</strong></td>
+                  <td class="recipe-pair-expr">
+                    <button class="tree-char-btn" style="font-size:15px;" type="button" data-drill-char="${escapeHtml(s.a)}">${escapeHtml(s.a)}</button>
+                    +
+                    <button class="tree-char-btn" style="font-size:15px;" type="button" data-drill-char="${escapeHtml(s.b)}">${escapeHtml(s.b)}</button>
+                    →
+                    <button class="tree-char-btn" style="font-size:15px;" type="button" data-drill-char="${escapeHtml(s.result)}">${escapeHtml(s.result)}</button>
+                  </td>
+                  <td>${escapeHtml(s.reason || "—")}</td>
+                  <td><span class="badge ${s.fromLive ? "badge-live" : "badge-preset"}">${s.fromLive ? "实盘" : "预设"} · ${escapeHtml(s.source.replace(/^preset:/, ""))}</span></td>
+                  <td><button class="btn btn-sm" type="button" data-jump-a="${escapeHtml(s.a)}" data-jump-b="${escapeHtml(s.b)}">编辑</button></td>
+                </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    container.innerHTML = `
+      <div class="panel-card">
+        <div class="char-hero">
+          <div class="char-seal${info.discovered ? " is-discovered" : ""}">
+            <div class="char-seal-glyph">${escapeHtml(info.char)}</div>
+            <div class="char-seal-depth">${info.reachable ? `Depth ${info.depth}` : "断链"}</div>
+          </div>
+          <div class="char-meta-grid">
+            <div class="meta-box">
+              <div class="meta-label">当前层数</div>
+              <div class="meta-value">${escapeHtml(depthText)}</div>
+            </div>
+            <div class="meta-box">
+              <div class="meta-label">通规分级</div>
+              <div class="meta-value">${escapeHtml(levelLabel)}</div>
+            </div>
+            <div class="meta-box">
+              <div class="meta-label">全服解锁状态</div>
+              <div class="meta-value">
+                ${
+                  info.discovered
+                    ? `<span class="badge badge-live">已解锁（始制）</span>`
+                    : `<span class="badge badge-preset">尚未全服发现</span>`
+                }
+              </div>
+            </div>
+            <div class="meta-box">
+              <div class="meta-label">全服首得配方 / 时间</div>
+              <div class="meta-value" style="font-size:12px;">
+                ${info.firstPairKey ? escapeHtml(info.firstPairKey.replace("|", " + ")) : info.isStarter ? "初始自带" : "—"}
+                <div style="color:var(--ink-muted);font-weight:400;">${escapeHtml(formatTime(info.discoveredAt))}</div>
+              </div>
+            </div>
+            <div class="meta-box">
+              <div class="meta-label">图谱连接度</div>
+              <div class="meta-value">入边 ${info.incomingRecipes.length} 条 · 出边 ${info.outgoingCount} 条</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="flavor-bar">
+          <span style="font-size:12px;color:var(--ink-muted);">四字风味文本：</span>
+          <span id="char-flavor-display" class="flavor-display">${escapeHtml(info.flavor || "（尚无风味）")}</span>
+          <input id="char-flavor-input" class="input" style="width:130px;height:30px;" maxlength="8" placeholder="输入四字风味" value="${escapeHtml(info.flavor)}" />
+          ${
+            info.discovered
+              ? `<button id="char-flavor-save-btn" class="btn btn-sm btn-jade" type="button">保存风味</button>`
+              : ""
+          }
+          <button id="char-flavor-ai-btn" class="btn btn-sm" type="button">${info.discovered ? "AI 重写并保存" : "AI 试写风味"}</button>
+          <span id="char-flavor-msg" class="feedback" style="min-height:auto;"></span>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-card-title">
+          <span>最短合成路线（从五行出发）</span>
+          <div class="sub-tabs">
+            <button id="view-visual-btn" class="sub-tab${this.routeView === "visual" ? " is-active" : ""}" type="button">图形树</button>
+            <button id="view-outline-btn" class="sub-tab${this.routeView === "outline" ? " is-active" : ""}" type="button">缩进树</button>
+            <button id="view-steps-btn" class="sub-tab${this.routeView === "steps" ? " is-active" : ""}" type="button">分步清单（${info.steps.length}）</button>
+          </div>
+        </div>
+        ${routeContent}
+      </div>
+
+      <div class="two-col">
+        <div class="panel-card">
+          <div class="panel-card-title">
+            <span>全部合成配方（入边 ${info.incomingRecipes.length} 条）</span>
+            ${
+              info.isStarter
+                ? ""
+                : `<button id="char-rev-reroll-btn" class="btn btn-sm btn-jade" type="button">AI 反向重跑拆解</button>`
+            }
+          </div>
+          <div id="char-rev-box"></div>
+          ${
+            info.incomingRecipes.length === 0
+              ? `<div class="status-box">${info.isStarter ? "五行本元无入边。" : "当前库中无指向此字的配方。"}</div>`
+              : `
+                <div style="overflow-x:auto;">
+                  <table class="steps-table">
+                    <thead>
+                      <tr>
+                        <th>组合</th>
+                        <th>深度</th>
+                        <th>来源与备注</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${info.incomingRecipes
+                        .map(
+                          (r) => `
+                        <tr>
+                          <td class="recipe-pair-expr">
+                            <button class="tree-char-btn" style="font-size:15px;" type="button" data-drill-char="${escapeHtml(r.a)}">${escapeHtml(r.a)}</button>
+                            +
+                            <button class="tree-char-btn" style="font-size:15px;" type="button" data-drill-char="${escapeHtml(r.b)}">${escapeHtml(r.b)}</button>
+                          </td>
+                          <td>${r.depth !== null ? `D${r.depth}` : `<span class="badge badge-danger">不可达</span>`}</td>
+                          <td>
+                            <span class="badge ${r.fromLive ? "badge-live" : "badge-preset"}">${r.fromLive ? "实盘" : "预设"}</span>
+                            <span style="font-size:12px;color:var(--ink-secondary);margin-left:4px;">${escapeHtml(r.reason || r.source)}</span>
+                          </td>
+                          <td><button class="btn btn-sm" type="button" data-jump-a="${escapeHtml(r.a)}" data-jump-b="${escapeHtml(r.b)}">改写</button></td>
+                        </tr>`
+                        )
+                        .join("")}
+                    </tbody>
+                  </table>
+                </div>
+              `
+          }
+        </div>
+
+        <div class="panel-card">
+          <h3 class="panel-card-title">以此字为原料的衍生（共 ${info.outgoingCount} 条${info.outgoingCount > info.outgoingSamples.length ? `，展示前 ${info.outgoingSamples.length} 条` : ""}）</h3>
+          ${
+            info.outgoingSamples.length === 0
+              ? `<div class="status-box">当前无下游衍生（终端叶节点）。</div>`
+              : `
+                <div class="outgoing-grid">
+                  ${info.outgoingSamples
+                    .map((r) => {
+                      const partner = r.a === info.char ? r.b : r.a;
+                      return `
+                        <button class="outgoing-pill" type="button" data-drill-char="${escapeHtml(r.result)}" title="${escapeHtml(`${r.a}+${r.b}→${r.result}（${r.reason || r.source}）`)}">
+                          <span>+ ${escapeHtml(partner)} →</span>
+                          <strong>${escapeHtml(r.result)}</strong>
+                          <span class="badge ${r.fromLive ? "badge-live" : "badge-preset"}">${r.depth !== null ? `D${r.depth}` : "?"}</span>
+                        </button>`;
+                    })
+                    .join("")}
+                </div>
+              `
+          }
+        </div>
+      </div>
+    `;
+
+    // Bind dynamic interactions inside char result
+    container.querySelector<HTMLButtonElement>("#view-visual-btn")?.addEventListener("click", () => {
+      this.routeView = "visual";
+      this.renderCharInfo(info);
+    });
+    container.querySelector<HTMLButtonElement>("#view-outline-btn")?.addEventListener("click", () => {
+      this.routeView = "outline";
+      this.renderCharInfo(info);
+    });
+    container.querySelector<HTMLButtonElement>("#view-steps-btn")?.addEventListener("click", () => {
+      this.routeView = "steps";
+      this.renderCharInfo(info);
+    });
+
+    if (useVisualWidget) {
+      const host = container.querySelector<HTMLDivElement>("#admin-stree-host");
+      if (host) {
+        mountSynthesisTreeWidget(host, {
+          targetChar: info.char,
+          edgeMap: this.buildAdminEdgeMap(info),
+          orientation: this.treeOrientation,
+          expandDuplicates: this.treeExpandDup,
+          zoom: this.treeZoom,
+          boardHeight: this.treeBoardHeight,
+          showSourceLegend: true,
+          onOrientationChange: (o) => {
+            this.treeOrientation = o;
+          },
+          onExpandDuplicatesChange: (v) => {
+            this.treeExpandDup = v;
+          },
+          onZoomChange: (z) => {
+            this.treeZoom = z;
+          },
+          onBoardHeightChange: (h) => {
+            this.treeBoardHeight = h;
+          },
+          onDrillChar: (nextChar) => {
+            void this.lookupChar(nextChar);
+          },
+          onEditRecipe: (a, b) => {
+            this.jumpToRecipeEditor(a, b);
+          },
+          onNotice: (msg, isErr) => {
+            this.setCharFeedback(msg, Boolean(isErr));
+          },
+        });
+      }
+    }
+
+    container.querySelectorAll<HTMLElement>("[data-drill-char]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextChar = btn.dataset.drillChar ?? "";
+        if (nextChar) void this.lookupChar(nextChar);
+      });
+    });
+
+    container.querySelectorAll<HTMLElement>("[data-jump-a]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const a = btn.dataset.jumpA ?? "";
+        const b = btn.dataset.jumpB ?? "";
+        if (a && b) this.jumpToRecipeEditor(a, b);
+      });
+    });
+
+    container.querySelector<HTMLButtonElement>("#char-flavor-save-btn")?.addEventListener("click", () => {
+      void this.updateCharFlavor(info.char, false);
+    });
+    container.querySelector<HTMLButtonElement>("#char-flavor-ai-btn")?.addEventListener("click", () => {
+      void this.updateCharFlavor(info.char, true);
+    });
+    container.querySelector<HTMLButtonElement>("#char-rev-reroll-btn")?.addEventListener("click", () => {
+      void this.handleCharReverseReroll(info);
+    });
+
+    this.renderCharReverseBox(info);
+  }
+
+  private renderCharReverseBox(info: AdminCharInfoResponse): void {
+    const box = this.el<HTMLDivElement>("#char-rev-box");
+    if (!box) return;
+    if (this.reverseCandidates.length === 0 && this.reverseFilteredCount === 0) {
+      box.innerHTML = "";
+      return;
+    }
+
+    if (this.reverseCandidates.length === 0) {
+      box.innerHTML = `<div class="status-box" style="border-color:var(--accent-cinnabar);color:var(--accent-cinnabar);">本次 AI 返回的拆解候选均已被占用或成环（共过滤 ${this.reverseFilteredCount} 条），请重试一次。</div>`;
+      return;
+    }
+
+    const picked =
+      this.reverseCandidates.find((c) => c.rank === this.selectedReverseRank) ??
+      this.reverseCandidates[0];
+    this.selectedReverseRank = picked.rank;
+
+    const replaceOptions = info.incomingRecipes
+      .map(
+        (r) =>
+          `<option value="${escapeHtml(r.pairKey)}">${escapeHtml(r.a)} + ${escapeHtml(r.b)}（${r.fromLive ? "实盘" : "预设"}）</option>`
+      )
+      .join("");
+
+    box.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:10px;padding:12px;background:var(--bg-paper);border:1px solid var(--accent-jade);">
+        <div style="font-size:12px;color:var(--accent-jade);font-weight:600;">
+          反向重跑顺位候选（共 ${this.reverseCandidates.length} 条可用，均未占用且无环${this.reverseFilteredCount > 0 ? `；已过滤 ${this.reverseFilteredCount} 条占用/成环候选` : ""}）：
+        </div>
+        <div class="cand-grid">
+          ${this.reverseCandidates
+            .map(
+              (c) => `
+            <button class="cand-card${c.rank === picked.rank ? " is-picked" : ""}" type="button" data-char-rev-rank="${c.rank}">
+              <div class="cand-head">
+                <span class="cand-rank">第 ${c.rank} 顺位 · 预计 D${c.newDepth}</span>
+                <span class="cand-char" style="font-size:18px;">${escapeHtml(c.a)} + ${escapeHtml(c.b)}</span>
+              </div>
+              <div class="cand-reason">${escapeHtml(c.reason || "—")}</div>
+              <div class="cand-flavor">${escapeHtml(c.a)}(D${c.aDepth}) + ${escapeHtml(c.b)}(D${c.bDepth}) → ${escapeHtml(info.char)} · 未占用</div>
+            </button>`
+            )
+            .join("")}
+        </div>
+        <div class="row" style="padding-top:6px;border-top:1px dashed var(--line-subtle);">
+          <button id="char-rev-add-btn" class="btn btn-sm btn-primary" type="button">写入隐藏配方（保留旧路）</button>
+          ${
+            info.incomingRecipes.length > 0
+              ? `
+                <select id="char-rev-replace-select" class="input" style="width:auto;height:28px;font-size:12px;">
+                  ${replaceOptions}
+                </select>
+                <button id="char-rev-replace-btn" class="btn btn-sm btn-jade" type="button">替换所选旧入边</button>
+              `
+              : ""
+          }
+          <button id="char-rev-load-btn" class="btn btn-sm" type="button">载入配方编辑器</button>
+        </div>
+      </div>
+    `;
+
+    box.querySelectorAll<HTMLButtonElement>("[data-char-rev-rank]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.selectedReverseRank = Number(btn.dataset.charRevRank);
+        this.renderCharReverseBox(info);
+      });
+    });
+
+    box.querySelector<HTMLButtonElement>("#char-rev-add-btn")?.addEventListener("click", () => {
+      void this.applyCharReverseCandidate(info, picked, null);
+    });
+    box.querySelector<HTMLButtonElement>("#char-rev-replace-btn")?.addEventListener("click", () => {
+      const oldKey = box.querySelector<HTMLSelectElement>("#char-rev-replace-select")?.value ?? "";
+      if (oldKey) void this.applyCharReverseCandidate(info, picked, oldKey);
+    });
+    box.querySelector<HTMLButtonElement>("#char-rev-load-btn")?.addEventListener("click", () => {
+      this.loadReverseIntoRecipeEditor(picked, info.char, info.flavor);
+    });
+  }
+
+  private async handleCharReverseReroll(info: AdminCharInfoResponse): Promise<void> {
+    const btn = this.el<HTMLButtonElement>("#char-rev-reroll-btn");
+    const box = this.el<HTMLDivElement>("#char-rev-box");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "AI 拆解中…";
+    }
+    if (box) {
+      box.innerHTML = `<div class="status-box">正在调用 AI 为「<strong>${escapeHtml(info.char)}</strong>」反向重跑拆解配方（自动排除已占用与成环组合），请稍候…</div>`;
+    }
+    this.setCharFeedback(`正在请 AI 为「${info.char}」重跑反向拆解配方…`);
+    try {
+      const res = await adminPost<AdminReverseRerollResponse>(
+        this.primaryBaseUrl,
+        "/api/admin/reverse-reroll",
+        this.adminKey,
+        { char: info.char }
+      );
+      this.reverseCandidates = res.candidates;
+      this.reverseFilteredCount = res.filteredCount;
+      this.selectedReverseRank = res.candidates[0]?.rank ?? null;
+      this.renderCharReverseBox(info);
+      this.setCharFeedback(
+        res.candidates.length > 0
+          ? `反向重跑完成：返回 ${res.candidates.length} 个未占用无环顺位（已过滤 ${res.filteredCount} 个冲突/成环候选）。`
+          : `本次返回候选均被过滤（${res.filteredCount} 条），请点击按钮重试。`,
+        res.candidates.length === 0
+      );
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : "反向重跑失败。";
+      if (box) {
+        box.innerHTML = `<div class="status-box" style="border-color:var(--accent-cinnabar);color:var(--accent-cinnabar);">反向重跑失败：${escapeHtml(errMsg)}</div>`;
+      }
+      this.setCharFeedback(errMsg, true);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "AI 反向重跑拆解";
+      }
+    }
+  }
+
+  private async applyCharReverseCandidate(
+    info: AdminCharInfoResponse,
+    cand: AdminReverseCandidate,
+    replaceOldPairKey: string | null
+  ): Promise<void> {
+    this.setCharFeedback(
+      replaceOldPairKey
+        ? `正在写入「${cand.a} + ${cand.b} → ${info.char}」并删除旧配方「${replaceOldPairKey.replace("|", "+")}」…`
+        : `正在写入隐藏配方「${cand.a} + ${cand.b} → ${info.char}」…`
+    );
+    try {
+      await adminPost<AdminOverrideResponse>(
+        this.primaryBaseUrl,
+        "/api/admin/override",
+        this.adminKey,
+        {
+          a: cand.a,
+          b: cand.b,
+          result: info.char,
+          reason: cand.reason,
+        } satisfies AdminOverrideRequest
+      );
+      if (replaceOldPairKey) {
+        const [oldA, oldB] = replaceOldPairKey.split("|");
+        if (oldA && oldB) {
+          await adminPost<AdminOverrideResponse>(
+            this.primaryBaseUrl,
+            "/api/admin/override",
+            this.adminKey,
+            {
+              a: oldA,
+              b: oldB,
+              result: null,
+              reason: "",
+              deleteRecipe: true,
+            } satisfies AdminOverrideRequest
+          );
+        }
+      }
+      await this.refreshVerifyStats();
+      await this.lookupChar(info.char);
+      this.setCharFeedback(
+        replaceOldPairKey
+          ? `已替换旧配方，并将「${cand.a} + ${cand.b} → ${info.char}」写入隐藏预设表（未提前解锁）。`
+          : `已将「${cand.a} + ${cand.b} → ${info.char}」写入隐藏预设表（未提前解锁）。`
+      );
+    } catch (err) {
+      this.setCharFeedback(err instanceof Error ? err.message : "写入失败。", true);
+    }
+  }
+
+  private loadReverseIntoRecipeEditor(
+    cand: AdminReverseCandidate,
+    targetChar: string,
+    existingFlavor = ""
+  ): void {
+    this.switchTab("recipe");
+    const aEl = this.el<HTMLInputElement>("#admin-char-a");
+    const bEl = this.el<HTMLInputElement>("#admin-char-b");
+    if (aEl) aEl.value = cand.a;
+    if (bEl) bEl.value = cand.b;
+    this.fillEditor({
+      result: targetChar,
+      reason: cand.reason,
+      flavor: existingFlavor,
+    });
+    this.setRecipeFeedback(
+      `已载入反向第 ${cand.rank} 顺位「${cand.a} + ${cand.b} → ${targetChar}」（预计 D${cand.newDepth}，未占用），确认后点击「覆写所选后端」写入隐藏表。`
+    );
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  private async updateCharFlavor(char: string, regenerate: boolean): Promise<void> {
+    const input = this.el<HTMLInputElement>("#char-flavor-input");
+    const msg = this.el<HTMLSpanElement>("#char-flavor-msg");
+    const display = this.el<HTMLSpanElement>("#char-flavor-display");
+    const saveBtn = this.el<HTMLButtonElement>("#char-flavor-save-btn");
+    const aiBtn = this.el<HTMLButtonElement>("#char-flavor-ai-btn");
+
+    const flavorText = (input?.value ?? "").trim();
+    if (!regenerate && !flavorText) {
+      if (msg) {
+        msg.textContent = "请输入四字风味文本。";
+        msg.classList.add("is-error");
+      }
+      return;
+    }
+
+    if (saveBtn) saveBtn.disabled = true;
+    if (aiBtn) aiBtn.disabled = true;
+    if (msg) {
+      msg.classList.remove("is-error");
+      msg.textContent = regenerate ? "正在请 AI 生成四字风味…" : "正在保存风味…";
+    }
+
+    try {
+      const res = await adminPost<AdminFlavorUpdateResponse>(
+        this.primaryBaseUrl,
+        "/api/admin/flavor",
+        this.adminKey,
+        regenerate ? { char, regenerate: true } : { char, flavor: flavorText }
+      );
+      if (input) input.value = res.flavor;
+      if (res.discovered) {
+        if (display) display.textContent = res.flavor;
+        if (this.currentCharInfo && this.currentCharInfo.char === char) {
+          this.currentCharInfo.flavor = res.flavor;
+        }
+        if (msg) msg.textContent = `已更新「${char}」风味为「${res.flavor}」。`;
+      } else if (msg) {
+        msg.textContent = `AI 试写结果：「${res.flavor}」（该字尚未全服发现，未写库）。`;
+      }
+    } catch (err) {
+      if (msg) {
+        msg.classList.add("is-error");
+        msg.textContent = err instanceof Error ? err.message : "风味操作失败。";
+      }
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+      if (aiBtn) aiBtn.disabled = false;
+    }
+  }
+
+  private jumpToRecipeEditor(a: string, b: string): void {
+    this.switchTab("recipe");
+    const aEl = this.el<HTMLInputElement>("#admin-char-a");
+    const bEl = this.el<HTMLInputElement>("#admin-char-b");
+    if (aEl) aEl.value = a;
+    if (bEl) bEl.value = b;
+    this.candidates = [];
+    this.renderCandidates();
+    this.setRecipeFeedback("");
+    void this.handleLookup();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  // ==================== TAB 2: RECIPE MANAGER ====================
+  private getPair(): { a: string; b: string } | null {
+    const a = (this.el<HTMLInputElement>("#admin-char-a")?.value ?? "").trim();
+    const b = (this.el<HTMLInputElement>("#admin-char-b")?.value ?? "").trim();
+    if (!a || !b) {
+      this.setRecipeFeedback("请先输入甲、乙两个汉字。", true);
+      return null;
+    }
+    return { a, b };
+  }
+
+  private getActiveTargets(): Array<{ label: string; baseUrl: string; key: string }> {
+    const targets: Array<{ label: string; baseUrl: string; key: string }> = [];
+    const localChecked = this.el<HTMLInputElement>("#admin-target-local")?.checked ?? true;
+    const remoteChecked = this.el<HTMLInputElement>("#admin-target-remote")?.checked ?? false;
+
+    if (localChecked) {
+      targets.push({
+        label: this.primaryBaseUrl ? "主后端" : "本地后端",
+        baseUrl: this.primaryBaseUrl,
+        key: this.adminKey,
+      });
+    }
+    if (remoteChecked) {
+      const remoteUrl = (this.el<HTMLInputElement>("#admin-remote-url")?.value ?? "")
+        .trim()
+        .replace(/\/+$/, "");
+      const remoteKey =
+        (this.el<HTMLInputElement>("#admin-remote-key")?.value ?? "").trim() || this.adminKey;
+      if (remoteUrl && remoteUrl !== this.primaryBaseUrl) {
+        targets.push({ label: "第二后端", baseUrl: remoteUrl, key: remoteKey });
+      }
+    }
+    return targets;
+  }
+
+  private getReadTarget(): { baseUrl: string; key: string } | null {
+    const targets = this.getActiveTargets();
+    if (targets.length === 0) {
+      this.setRecipeFeedback("请至少勾选一个目标后端。", true);
+      return null;
+    }
+    return targets[0];
+  }
+
+  private setRecipeBusy(flag: boolean, message?: string): void {
+    this.busy = flag;
+    for (const id of [
+      "#admin-lookup-btn",
+      "#admin-reroll-btn",
+      "#admin-rev-lookup-btn",
+      "#admin-rev-reroll-btn",
+      "#admin-draft-btn",
+      "#admin-apply-btn",
+      "#admin-delete-btn",
+    ]) {
+      const btn = this.el<HTMLButtonElement>(id);
+      if (btn) btn.disabled = flag;
+    }
+    if (message !== undefined) this.setRecipeFeedback(message);
+  }
+
+  private setRecipeFeedback(text: string, isError = false): void {
+    const box = this.el<HTMLDivElement>("#admin-feedback");
+    if (!box) return;
+    box.textContent = text;
+    box.classList.toggle("is-error", isError);
+  }
+
+  private fillEditor(params: { result: string | null; reason: string; flavor: string }): void {
+    const resultInput = this.el<HTMLInputElement>("#admin-result");
+    const setNullCheck = this.el<HTMLInputElement>("#admin-set-null");
+    const reasonInput = this.el<HTMLInputElement>("#admin-reason");
+    const flavorInput = this.el<HTMLInputElement>("#admin-flavor");
+
+    if (setNullCheck && resultInput) {
+      const isNull = params.result === null;
+      setNullCheck.checked = isNull;
+      resultInput.disabled = isNull;
+      resultInput.value = params.result ?? "";
+    }
+    if (reasonInput) reasonInput.value = params.reason;
+    if (flavorInput) flavorInput.value = params.flavor;
+  }
+
+  private renderCandidates(): void {
+    const container = this.el<HTMLDivElement>("#admin-candidates");
+    if (!container) return;
+    if (this.candidates.length === 0) {
+      container.innerHTML = "";
+      return;
+    }
+    container.innerHTML = this.candidates
+      .map(
+        (c) => `
+        <button class="cand-card" type="button" data-rank="${c.rank}">
+          <div class="cand-head">
+            <span class="cand-rank">第 ${c.rank} 顺位</span>
+            <span class="cand-char">${escapeHtml(c.char)}</span>
+          </div>
+          <div class="cand-reason">${escapeHtml(c.reason || "—")}</div>
+          <div class="cand-flavor">${c.existingFlavor ? `库中风味：${escapeHtml(c.existingFlavor)}` : "尚未生成风味"}</div>
+        </button>`
+      )
+      .join("");
+
+    container.querySelectorAll<HTMLButtonElement>(".cand-card").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const rank = Number(btn.dataset.rank);
+        const picked = this.candidates.find((c) => c.rank === rank);
+        if (!picked) return;
+        this.fillEditor({
+          result: picked.char,
+          reason: picked.reason,
+          flavor: picked.existingFlavor,
+        });
+        container
+          .querySelectorAll(".cand-card")
+          .forEach((el) => el.classList.toggle("is-picked", el === btn));
+        this.setRecipeFeedback(`已选中第 ${picked.rank} 顺位「${picked.char}」，确认后点击「覆写所选后端」。`);
+      });
+    });
+  }
+
+  private async handleLookup(): Promise<void> {
+    if (this.busy) return;
+    const pair = this.getPair();
+    const target = this.getReadTarget();
+    if (!pair || !target) return;
+
+    this.setRecipeBusy(true, "查询当前缓存中…");
+    try {
+      const data = await adminPost<AdminLookupResponse>(
+        target.baseUrl,
+        "/api/admin/lookup",
+        target.key,
+        pair
+      );
+      const infoEl = this.el<HTMLDivElement>("#admin-current-info");
+      if (infoEl) {
+        if (!data.exists) {
+          infoEl.innerHTML = `<strong>${escapeHtml(data.a)} + ${escapeHtml(data.b)}</strong>：当前库中尚无缓存。`;
+        } else {
+          const resLabel = data.result
+            ? `<strong>${escapeHtml(data.result)}</strong>`
+            : "<strong>（无果）</strong>";
+          const inspectBtn = data.result
+            ? `<button id="lookup-inspect-result" class="btn btn-sm" style="margin-left:10px;" type="button">查「${escapeHtml(data.result)}」档案与合成树 →</button>`
+            : "";
+          infoEl.innerHTML = `
+            <div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;">
+              <span>当前缓存：${escapeHtml(data.a)} + ${escapeHtml(data.b)} → ${resLabel}（来源：${escapeHtml(data.model || "未知")}）</span>
+              ${inspectBtn}
+            </div>
+            <div style="margin-top:4px;font-size:12px;">备注：${escapeHtml(data.reason || "—")} · 风味：${escapeHtml(data.flavor || "—")}</div>
+          `;
+          infoEl.querySelector<HTMLButtonElement>("#lookup-inspect-result")?.addEventListener("click", () => {
+            if (data.result) {
+              this.switchTab("char");
+              void this.lookupChar(data.result);
+            }
+          });
+        }
+      }
+      if (data.exists) {
+        this.fillEditor({
+          result: data.result,
+          reason: data.reason,
+          flavor: data.flavor,
+        });
+      }
+      this.setRecipeFeedback("查询完成。");
+    } catch (err) {
+      this.setRecipeFeedback(err instanceof Error ? err.message : "查询失败。", true);
+    } finally {
+      this.setRecipeBusy(false);
+    }
+  }
+
+  private async handleReroll(): Promise<void> {
+    if (this.busy) return;
+    const pair = this.getPair();
+    const target = this.getReadTarget();
+    if (!pair || !target) return;
+
+    this.setRecipeBusy(true, "正在调用 AI 重跑全部顺位候选…");
+    try {
+      const data = await adminPost<AdminRerollResponse>(
+        target.baseUrl,
+        "/api/admin/reroll",
+        target.key,
+        pair
+      );
+      this.candidates = data.candidates;
+      this.renderCandidates();
+      if (data.candidates.length === 0) {
+        this.fillEditor({ result: null, reason: "", flavor: "" });
+        this.setRecipeFeedback("AI 判定本组合为无果（0 候选）。");
+      } else {
+        const first = data.candidates[0];
+        this.fillEditor({
+          result: first.char,
+          reason: first.reason,
+          flavor: first.existingFlavor,
+        });
+        this.el(".cand-card")?.classList.add("is-picked");
+        this.setRecipeFeedback(`重跑完成，共返回 ${data.candidates.length} 个顺位候选；点击任意卡片可切换采用。`);
+      }
+    } catch (err) {
+      this.setRecipeFeedback(err instanceof Error ? err.message : "重跑失败。", true);
+    } finally {
+      this.setRecipeBusy(false);
+    }
+  }
+
+  private renderRecipeReverseCandidates(): void {
+    const container = this.el<HTMLDivElement>("#admin-rev-candidates");
+    if (!container) return;
+    if (this.recipeReverseCandidates.length === 0) {
+      container.innerHTML = "";
+      return;
+    }
+    const targetChar = this.recipeReverseTarget;
+    container.innerHTML = this.recipeReverseCandidates
+      .map(
+        (c) => `
+        <button class="cand-card" type="button" data-recipe-rev-rank="${c.rank}">
+          <div class="cand-head">
+            <span class="cand-rank">第 ${c.rank} 顺位 · 预计 D${c.newDepth}</span>
+            <span class="cand-char" style="font-size:19px;">${escapeHtml(c.a)} + ${escapeHtml(c.b)}</span>
+          </div>
+          <div class="cand-reason">${escapeHtml(c.reason || "—")}</div>
+          <div class="cand-flavor">${escapeHtml(c.a)}(D${c.aDepth}) + ${escapeHtml(c.b)}(D${c.bDepth}) → ${escapeHtml(targetChar)} · 未占用</div>
+        </button>`
+      )
+      .join("");
+
+    container.querySelectorAll<HTMLButtonElement>("[data-recipe-rev-rank]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const rank = Number(btn.dataset.recipeRevRank);
+        const picked = this.recipeReverseCandidates.find((c) => c.rank === rank);
+        if (!picked) return;
+        const aEl = this.el<HTMLInputElement>("#admin-char-a");
+        const bEl = this.el<HTMLInputElement>("#admin-char-b");
+        if (aEl) aEl.value = picked.a;
+        if (bEl) bEl.value = picked.b;
+        this.fillEditor({ result: targetChar, reason: picked.reason, flavor: "" });
+        container
+          .querySelectorAll(".cand-card")
+          .forEach((el) => el.classList.toggle("is-picked", el === btn));
+        this.setRecipeFeedback(
+          `已采纳反向第 ${picked.rank} 顺位「${picked.a} + ${picked.b} → ${targetChar}」（未占用，预计 D${picked.newDepth}），点击「覆写所选后端」即可写入隐藏预设表。`
+        );
+      });
+    });
+  }
+
+  private setReverseInfo(html: string, isError = false): void {
+    const infoBox = this.el<HTMLDivElement>("#admin-rev-info");
+    if (!infoBox) return;
+    infoBox.style.display = "";
+    infoBox.style.borderColor = isError ? "var(--accent-cinnabar)" : "";
+    infoBox.style.color = isError ? "var(--accent-cinnabar)" : "";
+    infoBox.innerHTML = html;
+  }
+
+  private async handleRecipeReverseLookup(): Promise<void> {
+    if (this.busy) return;
+    const target = this.getReadTarget();
+    if (!target) {
+      this.setReverseInfo("请先在上方勾选至少一个目标后端。", true);
+      return;
+    }
+    const ch = (this.el<HTMLInputElement>("#admin-rev-target")?.value ?? "").trim();
+    if (!ch) {
+      this.setReverseInfo("请先输入需要查询的目标单字。", true);
+      this.setRecipeFeedback("请先输入需要查询的目标单字。", true);
+      return;
+    }
+
+    const lookupBtn = this.el<HTMLButtonElement>("#admin-rev-lookup-btn");
+    if (lookupBtn) lookupBtn.textContent = "查询中…";
+    this.setReverseInfo(`正在查询「<strong>${escapeHtml(ch)}</strong>」当前全部入边配方与层数…`);
+    this.setRecipeBusy(true, `查询「${ch}」当前入边配方中…`);
+
+    try {
+      const info = await adminPost<AdminCharInfoResponse>(
+        target.baseUrl,
+        "/api/admin/char",
+        target.key,
+        { char: ch }
+      );
+      const depthStr = info.reachable ? `D${info.depth}` : "不可达";
+      const discStr = info.discovered ? "已全服解锁" : "未解锁";
+      const rowsHtml =
+        info.incomingRecipes.length === 0
+          ? `<div style="margin-top:6px;color:var(--ink-muted);">${info.isStarter ? "五行本元无入边配方。" : "当前库中尚无指向该字的配方。"}</div>`
+          : `
+            <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
+              ${info.incomingRecipes
+                .map(
+                  (r) => `
+                <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;padding:4px 8px;background:var(--bg-card);border:1px solid var(--line-subtle);">
+                  <span>
+                    <strong style="font-family:var(--font-serif);font-size:15px;">${escapeHtml(r.a)} + ${escapeHtml(r.b)}</strong>
+                    → <strong>${escapeHtml(info.char)}</strong>
+                    <span class="badge ${r.fromLive ? "badge-live" : "badge-preset"}" style="margin-left:4px;">${r.fromLive ? "实盘" : "预设"} · ${r.depth !== null ? `D${r.depth}` : "?"}</span>
+                    <span style="font-size:12px;color:var(--ink-secondary);margin-left:4px;">${escapeHtml(r.reason || r.source)}</span>
+                  </span>
+                  <button class="btn btn-sm" type="button" data-rev-load-a="${escapeHtml(r.a)}" data-rev-load-b="${escapeHtml(r.b)}" data-rev-load-r="${escapeHtml(r.reason)}">载入编辑</button>
+                </div>`
+                )
+                .join("")}
+            </div>
+          `;
+
+      this.setReverseInfo(`
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+          <span>
+            当前档案：<strong>${escapeHtml(info.char)}</strong>（${depthStr} · ${discStr} · 风味：${escapeHtml(info.flavor || "无")} · 共 ${info.incomingRecipes.length} 条入边）
+          </span>
+          <button id="rev-open-tree-btn" class="btn btn-sm" type="button">查看完整合成树 →</button>
+        </div>
+        ${rowsHtml}
+      `);
+
+      const infoBox = this.el<HTMLDivElement>("#admin-rev-info");
+      infoBox?.querySelector<HTMLButtonElement>("#rev-open-tree-btn")?.addEventListener("click", () => {
+        this.switchTab("char");
+        void this.lookupChar(info.char);
+      });
+      infoBox?.querySelectorAll<HTMLButtonElement>("[data-rev-load-a]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const a = btn.dataset.revLoadA ?? "";
+          const b = btn.dataset.revLoadB ?? "";
+          const reason = btn.dataset.revLoadR ?? "";
+          const aEl = this.el<HTMLInputElement>("#admin-char-a");
+          const bEl = this.el<HTMLInputElement>("#admin-char-b");
+          if (aEl) aEl.value = a;
+          if (bEl) bEl.value = b;
+          this.fillEditor({ result: info.char, reason, flavor: info.flavor });
+          this.setRecipeFeedback(`已载入现有配方「${a} + ${b} → ${info.char}」，可修改或删除。`);
+        });
+      });
+
+      this.setRecipeFeedback(`已查得「${info.char}」当前 ${info.incomingRecipes.length} 条入边配方。`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "查询失败。";
+      this.setReverseInfo(`查询失败：${escapeHtml(msg)}`, true);
+      this.setRecipeFeedback(msg, true);
+    } finally {
+      if (lookupBtn) lookupBtn.textContent = "查当前";
+      this.setRecipeBusy(false);
+    }
+  }
+
+  private async handleRecipeReverseReroll(): Promise<void> {
+    if (this.busy) return;
+    const target = this.getReadTarget();
+    if (!target) {
+      this.setReverseInfo("请先在上方勾选至少一个目标后端。", true);
+      return;
+    }
+    const ch = (this.el<HTMLInputElement>("#admin-rev-target")?.value ?? "").trim();
+    if (!ch) {
+      this.setReverseInfo("请先输入需要反向拆解的目标单字。", true);
+      this.setRecipeFeedback("请先输入需要反向拆解的目标单字。", true);
+      return;
+    }
+
+    const rerollBtn = this.el<HTMLButtonElement>("#admin-rev-reroll-btn");
+    if (rerollBtn) rerollBtn.textContent = "AI 拆解中…";
+    this.recipeReverseCandidates = [];
+    this.renderRecipeReverseCandidates();
+    this.setReverseInfo(`正在调用 AI 为「<strong>${escapeHtml(ch)}</strong>」反向重跑拆解顺位（自动排除已占用与成环组合），请稍候…`);
+    this.setRecipeBusy(true, `正在请 AI 为「${ch}」反向重跑拆解顺位…`);
+    try {
+      const data = await adminPost<AdminReverseRerollResponse>(
+        target.baseUrl,
+        "/api/admin/reverse-reroll",
+        target.key,
+        { char: ch }
+      );
+      this.recipeReverseTarget = data.char;
+      this.recipeReverseCandidates = data.candidates;
+      this.renderRecipeReverseCandidates();
+
+      if (data.candidates.length > 0) {
+        this.setReverseInfo(
+          `目标字 <strong>${escapeHtml(data.char)}</strong>（当前 ${data.currentDepth !== null ? `D${data.currentDepth}` : "不可达"}）：返回 <strong>${data.candidates.length}</strong> 个未占用且无环的拆解顺位（已自动过滤 ${data.filteredCount} 条冲突/成环候选）。点击任意卡片填入下方覆写表单。`
+        );
+        const first = data.candidates[0];
+        const aEl = this.el<HTMLInputElement>("#admin-char-a");
+        const bEl = this.el<HTMLInputElement>("#admin-char-b");
+        if (aEl) aEl.value = first.a;
+        if (bEl) bEl.value = first.b;
+        this.fillEditor({ result: data.char, reason: first.reason, flavor: "" });
+        this.el("#admin-rev-candidates .cand-card")?.classList.add("is-picked");
+        this.setRecipeFeedback(
+          `反向重跑完成，已默认选中第 1 顺位「${first.a} + ${first.b} → ${data.char}」，可点击其他卡片切换。`
+        );
+      } else {
+        this.setReverseInfo(
+          `目标字 <strong>${escapeHtml(data.char)}</strong>：本次 AI 返回的候选均已被占用或成环（已过滤 ${data.filteredCount} 条），请再试一次。`,
+          true
+        );
+        this.setRecipeFeedback("本次无未占用无环候选，请再试一次。", true);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "反向重跑失败。";
+      this.setReverseInfo(`反向重跑失败：${escapeHtml(msg)}`, true);
+      this.setRecipeFeedback(msg, true);
+    } finally {
+      if (rerollBtn) rerollBtn.textContent = "反向重跑 AI 拆解";
+      this.setRecipeBusy(false);
+    }
+  }
+
+  private async handleDraft(): Promise<void> {
+    if (this.busy) return;
+    const pair = this.getPair();
+    const target = this.getReadTarget();
+    if (!pair || !target) return;
+
+    const result = (this.el<HTMLInputElement>("#admin-result")?.value ?? "").trim();
+    if (!result) {
+      this.setRecipeFeedback("请先在「新结果单字」输入目标汉字。", true);
+      return;
+    }
+
+    this.setRecipeBusy(true, `正在请 AI 为「${pair.a} + ${pair.b} → ${result}」代写备注与四字风味…`);
+    try {
+      const data = await adminPost<AdminDraftResponse>(
+        target.baseUrl,
+        "/api/admin/draft",
+        target.key,
+        { a: pair.a, b: pair.b, result }
+      );
+      this.fillEditor({
+        result: data.result,
+        reason: data.reason,
+        flavor: data.flavor || data.existingFlavor,
+      });
+      const hint = data.existingFlavor
+        ? `（库中原有风味「${data.existingFlavor}」，勾选「强制覆盖」才会替换）`
+        : "（该字尚未全服发现，覆写写入隐藏表时不会提前写入风味，待首位玩家首得时自动生成）";
+      this.setRecipeFeedback(`AI 代写完成${hint}。`);
+    } catch (err) {
+      this.setRecipeFeedback(err instanceof Error ? err.message : "代写失败。", true);
+    } finally {
+      this.setRecipeBusy(false);
+    }
+  }
+
+  private async handleOverride(deleteRecipe: boolean): Promise<void> {
+    if (this.busy) return;
+    const pair = this.getPair();
+    if (!pair) return;
+    const targets = this.getActiveTargets();
+    if (targets.length === 0) {
+      this.setRecipeFeedback("请至少勾选一个目标后端。", true);
+      return;
+    }
+    if (targets.some((t) => !t.key)) {
+      this.setRecipeFeedback("所选后端缺少管理员口令。", true);
+      return;
+    }
+
+    const setNull = this.el<HTMLInputElement>("#admin-set-null")?.checked ?? false;
+    const resultRaw = (this.el<HTMLInputElement>("#admin-result")?.value ?? "").trim();
+    if (!deleteRecipe && !setNull && !resultRaw) {
+      this.setRecipeFeedback("请输入新结果单字，或勾选「设为无果」。", true);
+      return;
+    }
+    if (deleteRecipe && !window.confirm(`确认删除「${pair.a} + ${pair.b}」在所选后端的缓存？`)) {
+      return;
+    }
+
+    const payload: AdminOverrideRequest = {
+      a: pair.a,
+      b: pair.b,
+      result: deleteRecipe || setNull ? null : resultRaw,
+      reason: (this.el<HTMLInputElement>("#admin-reason")?.value ?? "").trim(),
+      flavor: (this.el<HTMLInputElement>("#admin-flavor")?.value ?? "").trim(),
+      overwriteFlavor: this.el<HTMLInputElement>("#admin-overwrite-flavor")?.checked ?? false,
+      deleteRecipe,
+    };
+
+    this.setRecipeBusy(true, `正在写入 ${targets.length} 个目标后端…`);
+    try {
+      const results = await Promise.allSettled(
+        targets.map(async (t) => ({
+          label: t.label,
+          data: await adminPost<AdminOverrideResponse>(
+            t.baseUrl,
+            "/api/admin/override",
+            t.key,
+            payload
+          ),
+        }))
+      );
+
+      const summaryParts: string[] = [];
+      let anyFailed = false;
+      for (let i = 0; i < results.length; i += 1) {
+        const res = results[i];
+        const label = targets[i].label;
+        if (res.status === "fulfilled") {
+          summaryParts.push(
+            deleteRecipe
+              ? `${label}：已删除缓存`
+              : res.value.data.hidden
+                ? `${label}：已写入隐藏配方「${res.value.data.result}」（未提前解锁）`
+                : `${label}：已覆写为「${res.value.data.result ?? "无果"}」`
+          );
+        } else {
+          anyFailed = true;
+          const msg = res.reason instanceof Error ? res.reason.message : "失败";
+          summaryParts.push(`${label}失败（${msg}）`);
+        }
+      }
+      this.setRecipeFeedback(summaryParts.join(" ｜ "), anyFailed);
+      void this.refreshVerifyStats();
+    } finally {
+      this.setRecipeBusy(false);
+    }
+  }
+}
+
+const rootEl = document.querySelector<HTMLElement>("#admin-app");
+if (rootEl) {
+  const app = new AdminStandaloneApp(rootEl);
+  void app.init();
+}

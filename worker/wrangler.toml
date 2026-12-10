@@ -1,0 +1,26 @@
+name = "tsalongs-api"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+routes = [
+  { pattern = "tsalongs-api.fukurei.dev", custom_domain = true }
+]
+
+[vars]
+DEEPSEEK_MODEL = "deepseek-flash"
+DEEPSEEK_REASONING_MODE = "low"
+# 联调完成后收紧为 "https://dveissre.github.io"
+ALLOWED_ORIGINS = "https://dveissre.github.io,http://127.0.0.1:5190,http://localhost:5190"
+DAILY_LLM_CAP = "3000"
+IP_RATE_LIMIT_MAX = "20"
+IP_RATE_LIMIT_WINDOW_SEC = "60"
+SESSION_TTL_SEC = "21600"
+# 初步内测阶段暂时关闭 Turnstile；公开大流量前改回 "false"
+ALLOW_DEV_BYPASS_TURNSTILE = "true"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "tsalongs-db"
+database_id = "f2aed527-ad3c-441a-b4a4-db7083338f70"
+migrations_dir = "migrations"

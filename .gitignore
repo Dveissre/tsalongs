@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.vite/
+.wrangler/
+coverage/
+*.local
+.dev.vars
+.DS_Store
+Thumbs.db
+
+# Prevent recipe spoilers in public repo (keep schema-only 0001 & 0003)
+worker/migrations/0002_seed_recipes.sql
+worker/migrations/0004_preset_recipes_part*.sql
+worker/migrations/0005_preset_recipes_part*.sql
+worker/migrations/0006_preset_recipes_part*.sql
+worker/migrations/0007_preset_recipes_part*.sql
