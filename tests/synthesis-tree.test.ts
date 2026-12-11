@@ -3,6 +3,7 @@ import type { LocalRecipeRecord } from "../src/state/storage";
 import {
   buildSynthesisTree,
   computeDefaultTreeZoom,
+  computeElementLeafCounts,
   computePlayerLineage,
 } from "../src/ui/synthesis-tree";
 
@@ -44,5 +45,25 @@ describe("synthesis-tree lineage & duplicate expansion", () => {
     expect(computeDefaultTreeZoom(420, 600)).toBe(1);
     expect(computeDefaultTreeZoom(800, 600)).toBe(0.75);
     expect(computeDefaultTreeZoom(1500, 600)).toBe(0.6);
+  });
+
+  it("computes exact expanded Five-Element leaf counts using BigInt DP", () => {
+    // 筑 = 土 + 木 (1 土, 1 木)
+    // 建 = 筑 + 筑 (2 土, 2 木)
+    // 栋 = 建 + 木 (2 土, 3 木)
+    const lineage = computePlayerLineage("栋", recipes);
+    const comp = computeElementLeafCounts("栋", lineage.edgeMap);
+    expect(comp.counts).toEqual({
+      金: 0n,
+      木: 3n,
+      水: 0n,
+      火: 0n,
+      土: 2n,
+    });
+    expect(comp.total).toBe(5n);
+    const wood = comp.shares.find((s) => s.char === "木");
+    const earth = comp.shares.find((s) => s.char === "土");
+    expect(wood?.ratio).toBeCloseTo(0.6, 4);
+    expect(earth?.ratio).toBeCloseTo(0.4, 4);
   });
 });

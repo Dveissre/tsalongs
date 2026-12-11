@@ -40,16 +40,95 @@ export interface SynthesisTreeWidgetOptions {
   edgeMap: Map<string, SynthesisEdgeInfo>;
   orientation: TreeOrientation;
   expandDuplicates: boolean;
+  linkDuplicates?: boolean;
   zoom?: number;
   boardHeight: number;
   showSourceLegend?: boolean;
   onOrientationChange?: (next: TreeOrientation) => void;
   onExpandDuplicatesChange?: (next: boolean) => void;
+  onLinkDuplicatesChange?: (next: boolean) => void;
   onZoomChange?: (next: number) => void;
   onBoardHeightChange?: (next: number) => void;
   onDrillChar?: (char: string) => void;
   onEditRecipe?: (a: string, b: string) => void;
   onNotice?: (message: string, isError?: boolean) => void;
+}
+
+export interface ElementLeafShare {
+  char: (typeof STARTER_CHARS)[number];
+  count: bigint;
+  ratio: number;
+}
+
+export interface ElementLeafComposition {
+  counts: Record<(typeof STARTER_CHARS)[number], bigint>;
+  total: bigint;
+  shares: ElementLeafShare[];
+}
+
+/**
+ * Compute exact Five-Element leaf counts in the fully expanded synthesis tree
+ * using memoized BigInt DAG DP (O(V) time, safe even for depth 60+ trees).
+ */
+export function computeElementLeafCounts(
+  targetChar: string,
+  edgeMap: Map<string, SynthesisEdgeInfo>
+): ElementLeafComposition {
+  type Starter = (typeof STARTER_CHARS)[number];
+  const starterSet = new Set<string>(STARTER_CHARS);
+  const memo = new Map<string, Record<Starter, bigint>>();
+
+  const zeroCounts = (): Record<Starter, bigint> => ({
+    金: 0n,
+    木: 0n,
+    水: 0n,
+    火: 0n,
+    土: 0n,
+  });
+
+  const dfs = (ch: string, stack: Set<string>): Record<Starter, bigint> => {
+    const cached = memo.get(ch);
+    if (cached) return cached;
+
+    if (starterSet.has(ch)) {
+      const base = zeroCounts();
+      base[ch as Starter] = 1n;
+      memo.set(ch, base);
+      return base;
+    }
+
+    const edge = edgeMap.get(ch);
+    if (!edge || stack.has(ch)) {
+      return zeroCounts();
+    }
+
+    stack.add(ch);
+    const left = dfs(edge.a, stack);
+    const right = dfs(edge.b, stack);
+    stack.delete(ch);
+
+    const sum = zeroCounts();
+    for (const el of STARTER_CHARS) {
+      sum[el] = left[el] + right[el];
+    }
+    memo.set(ch, sum);
+    return sum;
+  };
+
+  const counts = dfs(targetChar, new Set());
+  let total = 0n;
+  for (const el of STARTER_CHARS) {
+    total += counts[el];
+  }
+
+  const shares: ElementLeafShare[] = STARTER_CHARS.map((el) => {
+    const count = counts[el];
+    const ratio =
+      total > 0n ? Number((count * 100000n) / total) / 100000 : 0;
+    return { char: el, count, ratio };
+  });
+
+  return { counts, total, shares };
 }
 
 const MAX_RENDER_NODES = 650;
@@ -263,6 +342,7 @@ interface TreePalette {
   bg: string;
   dot: string;
   link: string;
+  dupLink: string;
   text: string;
   muted: string;
   rootFill: string;
@@ -283,6 +363,7 @@ function getTreePalette(theme: AppTheme): TreePalette {
       bg: "#1b1916",
       dot: "#38332c",
       link: "#726a5e",
+      dupLink: "#d87d63",
       text: "#ede8df",
       muted: "#a59b8d",
       rootFill: "#2c2414",
@@ -302,6 +383,7 @@ function getTreePalette(theme: AppTheme): TreePalette {
       bg: "#ffffff",
       dot: "#cccccc",
       link: "#000000",
+      dupLink: "#c21807",
       text: "#000000",
       muted: "#222222",
       rootFill: "#ffffff",
@@ -320,6 +402,7 @@ function getTreePalette(theme: AppTheme): TreePalette {
     bg: "#fbf9f5",
     dot: "#d6cec0",
     link: "#b5ac9d",
+    dupLink: "#b5523b",
     text: "#1c1a18",
     muted: "#766e63",
     rootFill: "#fbf4df",
@@ -335,6 +418,8 @@ function getTreePalette(theme: AppTheme): TreePalette {
   };
 }
 
+let svgMarkerSeed = 0;
+
 interface BuiltSvgResult {
   svgMarkup: string;
   exportSvgMarkup: string;
@@ -347,7 +432,8 @@ function buildTreeSvg(
   root: SynthesisTreeNode,
   orientation: TreeOrientation,
   palette: TreePalette,
-  targetChar: string
+  targetChar: string,
+  linkDuplicates = false
 ): BuiltSvgResult {
   interface LayoutNode {
     id: number;
@@ -400,12 +486,66 @@ function buildTreeSvg(
     }
   }
 
-  const svgW = isH
+  const primaryByChar = new Map<string, LayoutNode>();
+  for (const item of allNodes) {
+    if (!item.node.refOnly && !item.node.isStarter && !primaryByChar.has(item.node.char)) {
+      primaryByChar.set(item.node.char, item);
+    }
+  }
+
+  const dupLinks: Array<{ src: LayoutNode; dst: LayoutNode }> = [];
+  if (linkDuplicates) {
+    for (const item of allNodes) {
+      if (!item.node.refOnly) continue;
+      const dst = primaryByChar.get(item.node.char);
+      if (dst && dst.id !== item.id) {
+        dupLinks.push({ src: item, dst });
+      }
+    }
+  }
+
+  const hasBlockingBetween = (src: LayoutNode, dst: LayoutNode): boolean => {
+    if (isH) {
+      const minY = Math.min(src.y, dst.y);
+      const maxY = Math.max(src.y, dst.y);
+      return allNodes.some(
+        (n) =>
+          n.id !== src.id &&
+          n.id !== dst.id &&
+          Math.abs(n.x - src.x) < nodeW * 0.8 &&
+          n.y > minY + 1 &&
+          n.y < maxY - 1
+      );
+    }
+    const minX = Math.min(src.x, dst.x);
+    const maxX = Math.max(src.x, dst.x);
+    return allNodes.some(
+      (n) =>
+        n.id !== src.id &&
+        n.id !== dst.id &&
+        Math.abs(n.y - src.y) < nodeH * 0.8 &&
+        n.x > minX + 1 &&
+        n.x < maxX - 1
+    );
+  };
+
+  const hasSameAxisBow = dupLinks.some(({ src, dst }) => {
+    const sameAxis = isH
+      ? Math.abs(dst.x - src.x) <= nodeW + 6
+      : Math.abs(dst.y - src.y) <= nodeH + 6;
+    if (!sameAxis) return false;
+    const aligned = isH ? Math.abs(dst.x - src.x) < 1 : Math.abs(dst.y - src.y) < 1;
+    return !(aligned && !hasBlockingBetween(src, dst));
+  });
+  const extraMarginX = hasSameAxisBow && isH ? 30 : 0;
+  const extraMarginY = hasSameAxisBow && !isH ? 30 : 0;
+
+  const svgW = (isH
     ? padX * 2 + maxLevel * gapX + nodeW
-    : padX * 2 + (leafCount - 1) * gapX + nodeW;
-  const svgH = isH
+    : padX * 2 + (leafCount - 1) * gapX + nodeW) + extraMarginX;
+  const svgH = (isH
     ? padY * 2 + (leafCount - 1) * gapY + nodeH
-    : padY * 2 + maxLevel * gapY + nodeH;
+    : padY * 2 + maxLevel * gapY + nodeH) + extraMarginY;
 
   const linkPaths: string[] = [];
   for (const parent of allNodes) {
@@ -430,6 +570,116 @@ function buildTreeSvg(
         );
       }
     }
+  }
+
+  const markerId = `stree-dup-arrow-${++svgMarkerSeed}`;
+  const dupLinkPaths: string[] = [];
+  let defsMarkup = "";
+  if (dupLinks.length > 0) {
+    const fmt = (v: number) => Math.round(v * 10) / 10;
+    // Sort incoming links per destination by source spatial order so parallel lines never cross
+    const orderedDupLinks = [...dupLinks].sort((p, q) => {
+      if (p.dst.id !== q.dst.id) return p.dst.id - q.dst.id;
+      return isH
+        ? p.src.x - q.src.x || q.src.y - p.src.y
+        : p.src.y - q.src.y || q.src.x - p.src.x;
+    });
+    const dstTotals = new Map<number, number>();
+    const dstSeen = new Map<number, number>();
+    for (const { dst } of orderedDupLinks) {
+      dstTotals.set(dst.id, (dstTotals.get(dst.id) ?? 0) + 1);
+    }
+
+    defsMarkup = `<defs><marker id="${markerId}" viewBox="0 0 8 8" refX="6.8" refY="4" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M1.2,1.4 L7,4 L1.2,6.6 L2.7,4 z" fill="${palette.dupLink}" /></marker></defs>`;
+    orderedDupLinks.forEach(({ src, dst }, idx) => {
+      const totalForDst = dstTotals.get(dst.id) ?? 1;
+      const slotForDst = dstSeen.get(dst.id) ?? 0;
+      dstSeen.set(dst.id, slotForDst + 1);
+      const fanStep = totalForDst > 1 ? Math.min(12, 24 / (totalForDst - 1)) : 0;
+      const dstOffset = (slotForDst - (totalForDst - 1) / 2) * fanStep;
+
+      const chXml = escapeXml(src.node.char);
+      const k = 0.6;
+      let d = "";
+
+      if (isH) {
+        const srcBelow = src.y >= dst.y;
+        const x2 = dst.x + nodeW * 0.5 + dstOffset;
+        const y2 = srcBelow ? dst.y + nodeH : dst.y;
+        const alignedSameCol = Math.abs(dst.x - src.x) < 1;
+
+        if (alignedSameCol && !hasBlockingBetween(src, dst)) {
+          // Same-column unobstructed (e.g. A+A=B siblings): crisp direct vertical arrow
+          const x1 = src.x + nodeW * 0.5 + dstOffset;
+          const y1 = srcBelow ? src.y : src.y + nodeH;
+          d = `M${fmt(x1)},${fmt(y1)} L${fmt(x2)},${fmt(y2)}`;
+        } else if (x2 > src.x + nodeW + 6) {
+          // Target is strictly to the right: clean orthogonal quarter-arc (right -> up/down)
+          const x1 = src.x + nodeW;
+          const y1 = src.y + nodeH * 0.5;
+          const cx1 = x1 + (x2 - x1) * k;
+          const cy2 = y2 + (y1 - y2) * k;
+          d = `M${fmt(x1)},${fmt(y1)} C${fmt(cx1)},${fmt(y1)} ${fmt(x2)},${fmt(cy2)} ${fmt(x2)},${fmt(y2)}`;
+        } else if (x2 < src.x - 6) {
+          // Target is strictly to the left: exit left side (offset from parent link) -> quarter-arc
+          const x1 = src.x;
+          const y1 = srcBelow ? src.y + nodeH * 0.28 : src.y + nodeH * 0.72;
+          const cx1 = x1 + (x2 - x1) * k;
+          const cy2 = y2 + (y1 - y2) * k;
+          d = `M${fmt(x1)},${fmt(y1)} C${fmt(cx1)},${fmt(y1)} ${fmt(x2)},${fmt(cy2)} ${fmt(x2)},${fmt(y2)}`;
+        } else {
+          // Same column with intermediate blocker: compact C1 bow inside the inter-column corridor
+          const x1 = src.x + nodeW;
+          const y1 = src.y + nodeH * 0.5;
+          const peakX = Math.max(src.x, dst.x) + nodeW + 16 + (idx % 3) * 5;
+          const midY = y1 + (y2 - y1) * 0.45;
+          d =
+            `M${fmt(x1)},${fmt(y1)} ` +
+            `C${fmt(x1 + (peakX - x1) * 0.62)},${fmt(y1)} ${fmt(peakX)},${fmt(y1 + (midY - y1) * 0.38)} ${fmt(peakX)},${fmt(midY)} ` +
+            `C${fmt(peakX)},${fmt(midY + (y2 - midY) * 0.55)} ${fmt(x2)},${fmt(y2 + (midY - y2) * 0.45)} ${fmt(x2)},${fmt(y2)}`;
+        }
+      } else {
+        const srcRight = src.x >= dst.x;
+        const x2 = srcRight ? dst.x + nodeW : dst.x;
+        const y2 = dst.y + nodeH * 0.5 + dstOffset;
+        const alignedSameRow = Math.abs(dst.y - src.y) < 1;
+
+        if (alignedSameRow && !hasBlockingBetween(src, dst)) {
+          // Same-row unobstructed (e.g. A+A=B siblings): crisp direct horizontal arrow
+          const x1 = srcRight ? src.x : src.x + nodeW;
+          const y1 = src.y + nodeH * 0.5 + dstOffset;
+          d = `M${fmt(x1)},${fmt(y1)} L${fmt(x2)},${fmt(y2)}`;
+        } else if (y2 > src.y + nodeH + 6) {
+          // Target is strictly below: orthogonal quarter-arc (down -> left/right)
+          const x1 = src.x + nodeW * 0.5;
+          const y1 = src.y + nodeH;
+          const cy1 = y1 + (y2 - y1) * k;
+          const cx2 = x2 + (x1 - x2) * k;
+          d = `M${fmt(x1)},${fmt(y1)} C${fmt(x1)},${fmt(cy1)} ${fmt(cx2)},${fmt(y2)} ${fmt(x2)},${fmt(y2)}`;
+        } else if (y2 < src.y - 6) {
+          // Target is strictly above: exit top edge (offset from parent link) -> quarter-arc
+          const x1 = srcRight ? src.x + nodeW * 0.28 : src.x + nodeW * 0.72;
+          const y1 = src.y;
+          const cy1 = y1 + (y2 - y1) * k;
+          const cx2 = x2 + (x1 - x2) * k;
+          d = `M${fmt(x1)},${fmt(y1)} C${fmt(x1)},${fmt(cy1)} ${fmt(cx2)},${fmt(y2)} ${fmt(x2)},${fmt(y2)}`;
+        } else {
+          // Same row with intermediate blocker: compact C1 bow downward, landing horizontally
+          const x1 = src.x + nodeW * 0.5;
+          const y1 = src.y + nodeH;
+          const peakY = Math.max(src.y, dst.y) + nodeH + 16 + (idx % 3) * 5;
+          const midX = x1 + (x2 - x1) * 0.45;
+          d =
+            `M${fmt(x1)},${fmt(y1)} ` +
+            `C${fmt(x1)},${fmt(y1 + (peakY - y1) * 0.62)} ${fmt(x1 + (midX - x1) * 0.38)},${fmt(peakY)} ${fmt(midX)},${fmt(peakY)} ` +
+            `C${fmt(midX + (x2 - midX) * 0.55)},${fmt(peakY)} ${fmt(x2 + (midX - x2) * 0.45)},${fmt(y2)} ${fmt(x2)},${fmt(y2)}`;
+        }
+      }
+
+      dupLinkPaths.push(
+        `<path class="stree-dup-link" data-dup-char="${chXml}" data-dup-src="${src.id}" data-dup-dst="${dst.id}" fill="none" stroke="${palette.dupLink}" stroke-width="1.35" stroke-dasharray="4 3" stroke-linecap="round" opacity="0.62" marker-end="url(#${markerId})" d="${d}" />`
+      );
+    });
   }
 
   const serifFamily = '"Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", serif';
@@ -477,7 +727,7 @@ function buildTreeSvg(
       </g>`;
   });
 
-  const innerContent = `${linkPaths.join("")}${nodeGroups.join("")}`;
+  const innerContent = `${defsMarkup}${linkPaths.join("")}${dupLinkPaths.join("")}${nodeGroups.join("")}`;
   const svgMarkup = `<svg class="stree-svg" xmlns="http://www.w3.org/2000/svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">${innerContent}</svg>`;
 
   // Exportable self-contained SVG with solid paper background + footer title
@@ -560,6 +810,7 @@ export function mountSynthesisTreeWidget(
 
   let orientation: TreeOrientation = opts.orientation;
   let expandDuplicates = opts.expandDuplicates;
+  let linkDuplicates = Boolean(opts.linkDuplicates) && !expandDuplicates;
   let userAdjustedZoom = typeof opts.zoom === "number";
   let zoom = typeof opts.zoom === "number" ? opts.zoom : 1;
   let boardHeight = Math.max(MIN_BOARD_HEIGHT, Math.min(MAX_BOARD_HEIGHT, opts.boardHeight));
@@ -587,7 +838,7 @@ export function mountSynthesisTreeWidget(
       opts.edgeMap,
       expandDuplicates
     );
-    const built = buildTreeSvg(root, orientation, palette, opts.targetChar);
+    const built = buildTreeSvg(root, orientation, palette, opts.targetChar, linkDuplicates);
     if (!userAdjustedZoom) {
       const approxAvail = Math.max(240, (container.clientWidth || 600) - 24);
       zoom = computeDefaultTreeZoom(built.svgW, approxAvail);
@@ -626,13 +877,16 @@ export function mountSynthesisTreeWidget(
               <input id="stree-expand-dup" type="checkbox" ${expandDuplicates ? "checked" : ""} />
               <span>展开重复节点</span>
             </label>
+            <label class="stree-check" title="${hasDuplicates ? "用虚线曲线将重复节点连向对应的已展开节点" : "当前树无重复子树"}">
+              <input id="stree-link-dup" type="checkbox" ${linkDuplicates ? "checked" : ""} />
+              <span>连接重复节点</span>
+            </label>
           </div>
           <div class="stree-tool-group">
             <button class="stree-btn" data-stree-zoom="out" type="button" title="缩小">−</button>
             <button class="stree-btn" data-stree-zoom="reset" type="button" title="重置 100%">${zoomPct}%</button>
             <button class="stree-btn" data-stree-zoom="in" type="button" title="放大">+</button>
             <button class="stree-btn" data-stree-zoom="fit" type="button" title="缩放至适应宽度">适宽</button>
-            <button class="stree-btn" data-stree-size="cycle" type="button" title="切换画板高度（也可拖动底边自由调节）">画板 ${Math.round(boardHeight)}px</button>
             <button class="stree-btn is-accent" data-stree-save="png" type="button" title="导出高清 PNG 图片">保存图片</button>
           </div>
         </div>
@@ -695,9 +949,7 @@ export function mountSynthesisTreeWidget(
     const applyBoardHeight = (nextHeight: number, persist = true) => {
       boardHeight = Math.max(MIN_BOARD_HEIGHT, Math.min(MAX_BOARD_HEIGHT, Math.round(nextHeight)));
       const vp = container.querySelector<HTMLDivElement>("#stree-viewport");
-      const sizeBtn = container.querySelector<HTMLButtonElement>('[data-stree-size="cycle"]');
       if (vp) vp.style.height = `${boardHeight}px`;
-      if (sizeBtn) sizeBtn.textContent = `画板 ${boardHeight}px`;
       if (persist) {
         saveTreeBoardHeight(boardHeight);
         opts.onBoardHeightChange?.(boardHeight);
@@ -719,8 +971,24 @@ export function mountSynthesisTreeWidget(
     // Expand duplicates toggle
     container.querySelector<HTMLInputElement>("#stree-expand-dup")?.addEventListener("change", (ev) => {
       expandDuplicates = (ev.target as HTMLInputElement).checked;
+      if (expandDuplicates && linkDuplicates) {
+        linkDuplicates = false;
+        opts.onLinkDuplicatesChange?.(false);
+      }
       userAdjustedZoom = false;
       opts.onExpandDuplicatesChange?.(expandDuplicates);
+      render();
+    });
+
+    // Link duplicates toggle
+    container.querySelector<HTMLInputElement>("#stree-link-dup")?.addEventListener("change", (ev) => {
+      linkDuplicates = (ev.target as HTMLInputElement).checked;
+      if (linkDuplicates && expandDuplicates) {
+        expandDuplicates = false;
+        opts.onExpandDuplicatesChange?.(false);
+      }
+      userAdjustedZoom = false;
+      opts.onLinkDuplicatesChange?.(linkDuplicates);
       render();
     });
 
@@ -750,13 +1018,6 @@ export function mountSynthesisTreeWidget(
       },
       { passive: false }
     );
-
-    // Board height preset cycle
-    container.querySelector<HTMLButtonElement>('[data-stree-size="cycle"]')?.addEventListener("click", () => {
-      const presets = [340, 480, 640];
-      const next = presets.find((h) => h > boardHeight + 20) ?? presets[0];
-      applyBoardHeight(next, true);
-    });
 
     // Drag bottom resizer to adjust board height smoothly
     const resizer = container.querySelector<HTMLDivElement>("#stree-resizer");
@@ -829,11 +1090,39 @@ export function mountSynthesisTreeWidget(
       resetHoverBar();
     });
 
+    const dupLinkEls = Array.from(container.querySelectorAll<SVGPathElement>(".stree-dup-link"));
+    const highlightDupLinks = (nodeId: number | null, char: string | null) => {
+      if (dupLinkEls.length === 0) return;
+      if (nodeId === null || !char) {
+        dupLinkEls.forEach((p) => {
+          p.classList.remove("is-highlight", "is-dim");
+        });
+        return;
+      }
+      let anyMatch = false;
+      for (const p of dupLinkEls) {
+        const match =
+          p.dataset.dupChar === char ||
+          Number(p.dataset.dupSrc) === nodeId ||
+          Number(p.dataset.dupDst) === nodeId;
+        if (match) anyMatch = true;
+      }
+      dupLinkEls.forEach((p) => {
+        const match =
+          p.dataset.dupChar === char ||
+          Number(p.dataset.dupSrc) === nodeId ||
+          Number(p.dataset.dupDst) === nodeId;
+        p.classList.toggle("is-highlight", anyMatch && match);
+        p.classList.toggle("is-dim", anyMatch && !match);
+      });
+    };
+
     container.querySelectorAll<SVGGElement>(".stree-node").forEach((g) => {
       g.addEventListener("mouseenter", () => {
         const id = Number(g.dataset.nodeId);
         const n = built.nodesById.get(id);
         if (!n || !hoverBar) return;
+        highlightDupLinks(id, n.char);
         const pairParts = n.pairKey ? n.pairKey.split("|") : [];
         const formula =
           pairParts.length === 2
@@ -863,6 +1152,10 @@ export function mountSynthesisTreeWidget(
           const b = btn.dataset.streeEditB ?? "";
           if (a && b) opts.onEditRecipe?.(a, b);
         });
+      });
+
+      g.addEventListener("mouseleave", () => {
+        highlightDupLinks(null, null);
       });
 
       g.addEventListener("click", () => {

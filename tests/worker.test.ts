@@ -15,7 +15,7 @@ import type {
   SessionResponse,
   StatsResponse,
 } from "../shared/protocol";
-import { handleWorkerRequest, type Env } from "../worker/src/index";
+import { handleWorkerRequest, resetWorkerRuntimeCache, type Env } from "../worker/src/index";
 
 /**
  * Lightweight deterministic in-memory D1 mock implementing the exact SQL statements
@@ -58,6 +58,36 @@ function createMockD1() {
     }
   >();
   const presetFlavors = new Map<string, { char: string; flavor: string; updated_at: number }>();
+  let globalCounters: {
+    total_discovered: number;
+    total_recipes: number;
+    total_null_recipes: number;
+    total_presets: number;
+    total_preset_flavors: number;
+    l1_discovered: number;
+    l2_discovered: number;
+    l3_discovered: number;
+    updated_at: number;
+  } | null = null;
+  const sqlLog: string[] = [];
+
+  const enableCounters = () => {
+    let nullCount = 0;
+    for (const r of recipes.values()) {
+      if (r.result_char === null) nullCount += 1;
+    }
+    globalCounters = {
+      total_discovered: discovered.size,
+      total_recipes: recipes.size,
+      total_null_recipes: nullCount,
+      total_presets: presetRecipes.size,
+      total_preset_flavors: presetFlavors.size,
+      l1_discovered: -1,
+      l2_discovered: 0,
+      l3_discovered: 0,
+      updated_at: 0,
+    };
+  };
 
   const db = {
     recipes,
@@ -66,7 +96,10 @@ function createMockD1() {
     discovered,
     dailyUsage,
     ipLimits,
+    sqlLog,
+    enableCounters,
     prepare(sql: string) {
+      sqlLog.push(sql);
       let bound: unknown[] = [];
       const stmt = {
         bind(...args: unknown[]) {
@@ -74,6 +107,12 @@ function createMockD1() {
           return stmt;
         },
         async first<T>() {
+          if (sql.includes("FROM global_counters WHERE id = 1")) {
+            if (!globalCounters) {
+              throw new Error("no such table: global_counters");
+            }
+            return { ...globalCounters } as T;
+          }
           if (sql.trim() === "SELECT 1 AS ok") {
             return { ok: 1 } as T;
           }
@@ -326,6 +365,46 @@ function createMockD1() {
             if (row) row.flavor = flavor;
             return { meta: { changes: row ? 1 : 0 } };
           }
+          if (sql.includes("UPDATE global_counters SET total_discovered = ?, l1_discovered = ?")) {
+            if (!globalCounters) {
+              throw new Error("no such table: global_counters");
+            }
+            const [total, l1, l2, l3, updatedAt] = bound as [number, number, number, number, number];
+            globalCounters.total_discovered = total;
+            globalCounters.l1_discovered = l1;
+            globalCounters.l2_discovered = l2;
+            globalCounters.l3_discovered = l3;
+            globalCounters.updated_at = updatedAt;
+            return { meta: { changes: 1 } };
+          }
+          if (sql.startsWith("UPDATE global_counters SET")) {
+            if (!globalCounters) {
+              throw new Error("no such table: global_counters");
+            }
+            const [dDisc, dRec, dNull, dPresets, dPFlavors, dL1, dL2, dL3, updatedAt] = bound as [
+              number,
+              number,
+              number,
+              number,
+              number,
+              number,
+              number,
+              number,
+              number,
+            ];
+            globalCounters.total_discovered = Math.max(0, globalCounters.total_discovered + dDisc);
+            globalCounters.total_recipes = Math.max(0, globalCounters.total_recipes + dRec);
+            globalCounters.total_null_recipes = Math.max(0, globalCounters.total_null_recipes + dNull);
+            globalCounters.total_presets = Math.max(0, globalCounters.total_presets + dPresets);
+            globalCounters.total_preset_flavors = Math.max(0, globalCounters.total_preset_flavors + dPFlavors);
+            if (globalCounters.l1_discovered >= 0) {
+              globalCounters.l1_discovered = Math.max(0, globalCounters.l1_discovered + dL1);
+              globalCounters.l2_discovered = Math.max(0, globalCounters.l2_discovered + dL2);
+              globalCounters.l3_discovered = Math.max(0, globalCounters.l3_discovered + dL3);
+            }
+            globalCounters.updated_at = updatedAt;
+            return { meta: { changes: 1 } };
+          }
           throw new Error(`Unhandled mock D1 run SQL: ${sql}`);
         },
       };
@@ -340,6 +419,8 @@ function createMockD1() {
     discovered: typeof discovered;
     dailyUsage: typeof dailyUsage;
     ipLimits: typeof ipLimits;
+    sqlLog: string[];
+    enableCounters: () => void;
   };
 }
 
@@ -1376,5 +1457,177 @@ describe("Worker API integration", () => {
     expect(mon.recentDiscoveries[0]?.reason).toBe("烈火熔炼金属");
     expect(mon.recentRecipes[0]?.result).toBeNull();
     expect(mon.dailyUsageHistory[0]?.llmCalls).toBe(42);
+  });
+
+  it("uses single-row global_counters without COUNT(*) scans and respects 15s memory cache", async () => {
+    resetWorkerRuntimeCache();
+    const db = createMockD1();
+    db.presetRecipes.set("水|火", {
+      pair_key: "水|火",
+      char_a: "水",
+      char_b: "火",
+      result_char: "汽",
+      reason: "水遇烈火化汽",
+      source: "seed",
+    });
+    db.enableCounters();
+
+    const env = makeEnv(db, { ADMIN_SECRET: "adm-cnt" });
+    let now = Date.UTC(2026, 11, 11, 5, 0, 0);
+
+    // 1. Stats + Admin verify should read global_counters, never COUNT(*) FROM preset_recipes / recipes
+    const statsRes = await handleWorkerRequest(
+      new Request("https://api.example.com/api/stats", {
+        method: "GET",
+        headers: { Origin: "https://dveissre.github.io" },
+      }),
+      env,
+      { now: () => now, enableMemoryCache: true }
+    );
+    expect(statsRes.status).toBe(200);
+    const statsBody = (await statsRes.json()) as StatsResponse;
+    expect(statsBody.totalDiscovered).toBe(5);
+    expect(statsBody.totalRecipes).toBe(0);
+
+    const beforeSecondStats = db.sqlLog.length;
+    now += 3000;
+    const statsRes2 = await handleWorkerRequest(
+      new Request("https://api.example.com/api/stats", {
+        method: "GET",
+        headers: { Origin: "https://dveissre.github.io" },
+      }),
+      env,
+      { now: () => now, enableMemoryCache: true }
+    );
+    expect(statsRes2.status).toBe(200);
+    const secondStatsSql = db.sqlLog.slice(beforeSecondStats);
+    // Only daily_usage should be queried; global_counters & starterFlavors hit 15s cache
+    expect(secondStatsSql.some((s) => s.includes("global_counters"))).toBe(false);
+    expect(secondStatsSql.some((s) => s.includes("COUNT(*)"))).toBe(false);
+
+    // 2. Admin monitor backfills L1/L2/L3 once, never scans preset_recipes
+    db.sqlLog.length = 0;
+    const mon1Res = await handleWorkerRequest(
+      new Request("https://api.example.com/api/admin/monitor", {
+        method: "POST",
+        headers: {
+          Origin: "https://dveissre.github.io",
+          "Content-Type": "application/json",
+          "X-Admin-Key": "adm-cnt",
+        },
+        body: JSON.stringify({ limit: 10 }),
+      }),
+      env,
+      { now: () => now, enableMemoryCache: true }
+    );
+    expect(mon1Res.status).toBe(200);
+    const mon1 = (await mon1Res.json()) as AdminMonitorResponse;
+    expect(mon1.totalPresets).toBe(1);
+    expect(mon1.levelCounts.l1).toBe(5);
+    expect(db.sqlLog.some((s) => s.includes("COUNT(*) AS cnt FROM preset_recipes"))).toBe(false);
+
+    // Second monitor call should NOT even scan discovered_chars for L1/L2/L3
+    db.sqlLog.length = 0;
+    const mon2Res = await handleWorkerRequest(
+      new Request("https://api.example.com/api/admin/monitor", {
+        method: "POST",
+        headers: {
+          Origin: "https://dveissre.github.io",
+          "Content-Type": "application/json",
+          "X-Admin-Key": "adm-cnt",
+        },
+        body: JSON.stringify({ limit: 10 }),
+      }),
+      env,
+      { now: () => now, enableMemoryCache: true }
+    );
+    expect(mon2Res.status).toBe(200);
+    expect(db.sqlLog.some((s) => s.trim() === "SELECT char FROM discovered_chars")).toBe(false);
+
+    // 3. Craft promotes preset recipe -> increments global_counters & invalidates cache
+    const sessionRes = await handleWorkerRequest(
+      new Request("https://api.example.com/api/session", {
+        method: "POST",
+        headers: { Origin: "https://dveissre.github.io", "Content-Type": "application/json" },
+        body: JSON.stringify({ turnstileToken: "ok" }),
+      }),
+      env,
+      { now: () => now, verifyTurnstile: async () => true, enableMemoryCache: true }
+    );
+    const { token } = (await sessionRes.json()) as SessionResponse;
+    const craftRes = await handleWorkerRequest(
+      new Request("https://api.example.com/api/craft", {
+        method: "POST",
+        headers: {
+          Origin: "https://dveissre.github.io",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ a: "水", b: "火" }),
+      }),
+      env,
+      {
+        now: () => now,
+        enableMemoryCache: true,
+        generateFlavor: async () => "蒸云化雨",
+      }
+    );
+    expect(craftRes.status).toBe(200);
+    const craftBody = (await craftRes.json()) as CraftResponse;
+    expect(craftBody.totalDiscovered).toBe(6);
+
+    const mon3Res = await handleWorkerRequest(
+      new Request("https://api.example.com/api/admin/monitor", {
+        method: "POST",
+        headers: {
+          Origin: "https://dveissre.github.io",
+          "Content-Type": "application/json",
+          "X-Admin-Key": "adm-cnt",
+        },
+        body: JSON.stringify({ limit: 10 }),
+      }),
+      env,
+      { now: () => now, enableMemoryCache: true }
+    );
+    const mon3 = (await mon3Res.json()) as AdminMonitorResponse;
+    expect(mon3.totalDiscovered).toBe(6);
+    expect(mon3.totalRecipes).toBe(1);
+    expect(mon3.levelCounts.l1).toBe(6);
+    resetWorkerRuntimeCache();
+  });
+
+  it("catches D1 quota exceptions at top level and returns CORS-enabled readable 503 JSON", async () => {
+    const brokenDb = {
+      prepare() {
+        return {
+          bind() {
+            return this;
+          },
+          async first() {
+            throw new Error("D1_ERROR: Exceeded daily limit of 5000000 rows read");
+          },
+          async all() {
+            throw new Error("D1_ERROR: Exceeded daily limit of 5000000 rows read");
+          },
+          async run() {
+            throw new Error("D1_ERROR: Exceeded daily limit of 5000000 rows read");
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const env = makeEnv(brokenDb);
+    const res = await handleWorkerRequest(
+      new Request("https://api.example.com/api/stats", {
+        method: "GET",
+        headers: { Origin: "https://dveissre.github.io" },
+      }),
+      env
+    );
+    expect(res.status).toBe(503);
+    expect(res.headers.get("Access-Control-Allow-Origin")).toBe("https://dveissre.github.io");
+    const body = (await res.json()) as { error: string; code: string };
+    expect(body.code).toBe("UPSTREAM_ERROR");
+    expect(body.error).toContain("额度");
   });
 });

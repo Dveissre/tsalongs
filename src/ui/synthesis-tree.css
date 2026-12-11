@@ -230,6 +230,20 @@
   pointer-events: none;
 }
 
+.stree-dup-link {
+  pointer-events: none;
+  transition: opacity 140ms ease, stroke-width 140ms ease;
+}
+
+.stree-dup-link.is-highlight {
+  opacity: 1;
+  stroke-width: 2.3;
+}
+
+.stree-dup-link.is-dim {
+  opacity: 0.18;
+}
+
 .stree-resizer {
   height: 14px;
   background: var(--bg-paper);

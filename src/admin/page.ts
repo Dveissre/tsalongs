@@ -112,7 +112,7 @@ class AdminStandaloneApp {
   private verifyInfo: AdminVerifyResponse | null = null;
   private activeTab: "monitor" | "char" | "recipe" = "monitor";
   private monitorData: AdminMonitorResponse | null = null;
-  private monitorIntervalSec = 10;
+  private monitorIntervalSec = 0;
   private monitorLimit = 50;
   private monitorTimer: number | null = null;
   private monitorLoading = false;
@@ -123,6 +123,7 @@ class AdminStandaloneApp {
   private routeView: "visual" | "outline" | "steps" = "visual";
   private treeOrientation: TreeOrientation = "h";
   private treeExpandDup = false;
+  private treeLinkDup = false;
   private treeZoom: number | undefined = undefined;
   private treeBoardHeight = loadSavedTreeBoardHeight(480);
   private charHistory: string[] = [];
@@ -344,10 +345,10 @@ class AdminStandaloneApp {
               </div>
               <div class="row">
                 <select id="monitor-interval-select" class="input" style="width:auto;height:28px;font-size:12px;">
-                  <option value="5"${this.monitorIntervalSec === 5 ? " selected" : ""}>每 5 秒</option>
-                  <option value="10"${this.monitorIntervalSec === 10 ? " selected" : ""}>每 10 秒</option>
-                  <option value="30"${this.monitorIntervalSec === 30 ? " selected" : ""}>每 30 秒</option>
                   <option value="0"${this.monitorIntervalSec === 0 ? " selected" : ""}>仅手动</option>
+                  <option value="60"${this.monitorIntervalSec === 60 ? " selected" : ""}>每 60 秒</option>
+                  <option value="120"${this.monitorIntervalSec === 120 ? " selected" : ""}>每 120 秒</option>
+                  <option value="300"${this.monitorIntervalSec === 300 ? " selected" : ""}>每 300 秒</option>
                 </select>
                 <select id="monitor-limit-select" class="input" style="width:auto;height:28px;font-size:12px;">
                   <option value="50"${this.monitorLimit === 50 ? " selected" : ""}>最新 50 字</option>
@@ -495,7 +496,7 @@ class AdminStandaloneApp {
     // Tab 0 (Monitor) events
     this.el<HTMLSelectElement>("#monitor-interval-select")?.addEventListener("change", (ev) => {
       const val = Number((ev.target as HTMLSelectElement).value);
-      this.monitorIntervalSec = Number.isFinite(val) && val >= 0 ? val : 10;
+      this.monitorIntervalSec = Number.isFinite(val) && val >= 0 ? val : 0;
       this.updateMonitorStatusBar();
       if (this.monitorIntervalSec > 0 && this.activeTab === "monitor") {
         this.startMonitorPolling();
@@ -1351,6 +1352,7 @@ class AdminStandaloneApp {
           edgeMap: this.buildAdminEdgeMap(info),
           orientation: this.treeOrientation,
           expandDuplicates: this.treeExpandDup,
+          linkDuplicates: this.treeLinkDup,
           zoom: this.treeZoom,
           boardHeight: this.treeBoardHeight,
           showSourceLegend: true,
@@ -1359,6 +1361,9 @@ class AdminStandaloneApp {
           },
           onExpandDuplicatesChange: (v) => {
             this.treeExpandDup = v;
+          },
+          onLinkDuplicatesChange: (v) => {
+            this.treeLinkDup = v;
           },
           onZoomChange: (z) => {
             this.treeZoom = z;

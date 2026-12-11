@@ -77,6 +77,45 @@ export interface WorkerDeps {
   generateReason?: typeof generateRecipeReason;
   verifyTurnstile?: typeof verifyTurnstileToken;
   now?: () => number;
+  enableMemoryCache?: boolean;
+}
+
+interface GlobalCounters {
+  totalDiscovered: number;
+  totalRecipes: number;
+  totalNullRecipes: number;
+  totalPresets: number;
+  totalPresetFlavors: number;
+  l1Discovered: number;
+  l2Discovered: number;
+  l3Discovered: number;
+}
+
+interface CounterDelta {
+  discovered?: number;
+  recipes?: number;
+  nullRecipes?: number;
+  presets?: number;
+  presetFlavors?: number;
+  l1?: number;
+  l2?: number;
+  l3?: number;
+}
+
+const MEMORY_CACHE_TTL_MS = 15_000;
+let cachedCounters: { value: GlobalCounters; fetchedAt: number } | null = null;
+let cachedStarterFlavors: { value: Record<string, string>; fetchedAt: number } | null = null;
+
+export function resetWorkerRuntimeCache(): void {
+  cachedCounters = null;
+  cachedStarterFlavors = null;
+}
+
+function invalidateCounterCache(includeStarterFlavors = false): void {
+  cachedCounters = null;
+  if (includeStarterFlavors) {
+    cachedStarterFlavors = null;
+  }
 }
 
 interface RecipeRow {
@@ -133,7 +172,9 @@ async function upsertPresetFlavor(
   char: string,
   flavor: string,
   now: number
-): Promise<void> {
+): Promise<boolean> {
+  const existing = await lookupPresetFlavor(db, char);
+  const inserted = !existing;
   try {
     await db
       .prepare(
@@ -155,13 +196,23 @@ async function upsertPresetFlavor(
       .bind(char, flavor, now)
       .run();
   }
+  if (inserted) {
+    await adjustGlobalCounters(db, { presetFlavors: 1 }, now);
+  }
+  return inserted;
 }
 
-async function deletePresetFlavor(db: D1Database, char: string): Promise<void> {
+async function deletePresetFlavor(db: D1Database, char: string, now = Date.now()): Promise<boolean> {
   try {
-    await db.prepare("DELETE FROM preset_flavors WHERE char = ?").bind(char).run();
+    const res = await db.prepare("DELETE FROM preset_flavors WHERE char = ?").bind(char).run();
+    const deleted = (res.meta.changes ?? 0) > 0;
+    if (deleted) {
+      await adjustGlobalCounters(db, { presetFlavors: -1 }, now);
+    }
+    return deleted;
   } catch {
     // Ignore if preset_flavors table does not exist yet
+    return false;
   }
 }
 
@@ -253,11 +304,218 @@ function errorResponse(
   return jsonResponse(payload, status, allowOrigin);
 }
 
-async function countTotalDiscovered(db: D1Database): Promise<number> {
-  const row = await db
-    .prepare("SELECT COUNT(*) AS cnt FROM discovered_chars")
-    .first<{ cnt: number }>();
-  return Number(row?.cnt ?? STARTER_CHARS.length);
+async function readGlobalCounters(
+  db: D1Database,
+  now: number,
+  enableMemoryCache: boolean
+): Promise<GlobalCounters> {
+  if (
+    enableMemoryCache &&
+    cachedCounters &&
+    now - cachedCounters.fetchedAt < MEMORY_CACHE_TTL_MS
+  ) {
+    return { ...cachedCounters.value };
+  }
+
+  try {
+    const row = await db
+      .prepare(
+        "SELECT total_discovered, total_recipes, total_null_recipes, total_presets, total_preset_flavors, l1_discovered, l2_discovered, l3_discovered FROM global_counters WHERE id = 1"
+      )
+      .first<{
+        total_discovered: number;
+        total_recipes: number;
+        total_null_recipes: number;
+        total_presets: number;
+        total_preset_flavors: number;
+        l1_discovered: number;
+        l2_discovered: number;
+        l3_discovered: number;
+      }>();
+
+    if (row) {
+      const value: GlobalCounters = {
+        totalDiscovered: Number(row.total_discovered ?? STARTER_CHARS.length),
+        totalRecipes: Number(row.total_recipes ?? 0),
+        totalNullRecipes: Number(row.total_null_recipes ?? 0),
+        totalPresets: Number(row.total_presets ?? 0),
+        totalPresetFlavors: Number(row.total_preset_flavors ?? 0),
+        l1Discovered: Number(row.l1_discovered ?? -1),
+        l2Discovered: Number(row.l2_discovered ?? 0),
+        l3Discovered: Number(row.l3_discovered ?? 0),
+      };
+      if (enableMemoryCache) {
+        cachedCounters = { value, fetchedAt: now };
+      }
+      return { ...value };
+    }
+  } catch {
+    // Fallback when migration 0009 has not yet been applied
+  }
+
+  const [discRow, recRow, nullRecRow, totalPresets, totalPresetFlavors] = await Promise.all([
+    db.prepare("SELECT COUNT(*) AS cnt FROM discovered_chars").first<{ cnt: number }>(),
+    db.prepare("SELECT COUNT(*) AS cnt FROM recipes").first<{ cnt: number }>(),
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM recipes WHERE result_char IS NULL")
+      .first<{ cnt: number }>(),
+    countTotalPresets(db),
+    countTotalPresetFlavors(db),
+  ]);
+
+  const fallback: GlobalCounters = {
+    totalDiscovered: Number(discRow?.cnt ?? STARTER_CHARS.length),
+    totalRecipes: Number(recRow?.cnt ?? 0),
+    totalNullRecipes: Number(nullRecRow?.cnt ?? 0),
+    totalPresets,
+    totalPresetFlavors,
+    l1Discovered: -1,
+    l2Discovered: 0,
+    l3Discovered: 0,
+  };
+
+  if (enableMemoryCache) {
+    cachedCounters = { value: fallback, fetchedAt: now };
+  }
+  return { ...fallback };
+}
+
+async function adjustGlobalCounters(
+  db: D1Database,
+  delta: CounterDelta,
+  now: number
+): Promise<void> {
+  const dDisc = delta.discovered ?? 0;
+  const dRec = delta.recipes ?? 0;
+  const dNull = delta.nullRecipes ?? 0;
+  const dPresets = delta.presets ?? 0;
+  const dPFlavors = delta.presetFlavors ?? 0;
+  const dL1 = delta.l1 ?? 0;
+  const dL2 = delta.l2 ?? 0;
+  const dL3 = delta.l3 ?? 0;
+
+  if (
+    dDisc === 0 &&
+    dRec === 0 &&
+    dNull === 0 &&
+    dPresets === 0 &&
+    dPFlavors === 0 &&
+    dL1 === 0 &&
+    dL2 === 0 &&
+    dL3 === 0
+  ) {
+    return;
+  }
+
+  invalidateCounterCache(false);
+
+  try {
+    await db
+      .prepare(
+        `UPDATE global_counters SET
+          total_discovered = MAX(0, total_discovered + ?),
+          total_recipes = MAX(0, total_recipes + ?),
+          total_null_recipes = MAX(0, total_null_recipes + ?),
+          total_presets = MAX(0, total_presets + ?),
+          total_preset_flavors = MAX(0, total_preset_flavors + ?),
+          l1_discovered = CASE WHEN l1_discovered >= 0 THEN MAX(0, l1_discovered + ?) ELSE l1_discovered END,
+          l2_discovered = CASE WHEN l1_discovered >= 0 THEN MAX(0, l2_discovered + ?) ELSE l2_discovered END,
+          l3_discovered = CASE WHEN l1_discovered >= 0 THEN MAX(0, l3_discovered + ?) ELSE l3_discovered END,
+          updated_at = ?
+        WHERE id = 1`
+      )
+      .bind(dDisc, dRec, dNull, dPresets, dPFlavors, dL1, dL2, dL3, now)
+      .run();
+  } catch {
+    // Ignore if global_counters table does not exist yet
+  }
+}
+
+async function ensureLevelCountsBackfilled(
+  db: D1Database,
+  counters: GlobalCounters,
+  now: number,
+  enableMemoryCache: boolean
+): Promise<GlobalCounters> {
+  if (counters.l1Discovered >= 0) return counters;
+
+  const allDiscoveredRows = await db
+    .prepare("SELECT char FROM discovered_chars")
+    .all<{ char: string }>();
+
+  let l1 = 0;
+  let l2 = 0;
+  let l3 = 0;
+  const list = allDiscoveredRows.results ?? [];
+  for (const row of list) {
+    const lv = getCharLevel(row.char);
+    if (lv === 1) l1 += 1;
+    else if (lv === 2) l2 += 1;
+    else if (lv === 3) l3 += 1;
+  }
+
+  const next: GlobalCounters = {
+    ...counters,
+    totalDiscovered: list.length,
+    l1Discovered: l1,
+    l2Discovered: l2,
+    l3Discovered: l3,
+  };
+
+  try {
+    await db
+      .prepare(
+        "UPDATE global_counters SET total_discovered = ?, l1_discovered = ?, l2_discovered = ?, l3_discovered = ?, updated_at = ? WHERE id = 1"
+      )
+      .bind(next.totalDiscovered, l1, l2, l3, now)
+      .run();
+  } catch {
+    // Ignore if global_counters table does not exist yet
+  }
+
+  if (enableMemoryCache) {
+    cachedCounters = { value: next, fetchedAt: now };
+  }
+  return next;
+}
+
+async function countTotalDiscovered(
+  db: D1Database,
+  now = Date.now(),
+  enableMemoryCache = false
+): Promise<number> {
+  const counters = await readGlobalCounters(db, now, enableMemoryCache);
+  return counters.totalDiscovered;
+}
+
+async function readStarterFlavors(
+  db: D1Database,
+  now: number,
+  enableMemoryCache: boolean
+): Promise<Record<string, string>> {
+  if (
+    enableMemoryCache &&
+    cachedStarterFlavors &&
+    now - cachedStarterFlavors.fetchedAt < MEMORY_CACHE_TTL_MS
+  ) {
+    return { ...cachedStarterFlavors.value };
+  }
+
+  const starterRows = await db
+    .prepare("SELECT char, flavor FROM discovered_chars WHERE char IN (?, ?, ?, ?, ?)")
+    .bind(...STARTER_CHARS)
+    .all<{ char: string; flavor?: string }>();
+
+  const starterFlavors: Record<string, string> = {};
+  for (const row of starterRows.results ?? []) {
+    if (row.char && typeof row.flavor === "string" && row.flavor.trim()) {
+      starterFlavors[row.char] = row.flavor.trim();
+    }
+  }
+  if (enableMemoryCache) {
+    cachedStarterFlavors = { value: starterFlavors, fetchedAt: now };
+  }
+  return { ...starterFlavors };
 }
 
 async function getCharFlavor(db: D1Database, char: string | null): Promise<string> {
@@ -281,37 +539,26 @@ async function handleHealth(env: Env, allowOrigin: string | null): Promise<Respo
 async function handleStats(
   env: Env,
   allowOrigin: string | null,
-  now: number
+  deps: Required<WorkerDeps>
 ): Promise<Response> {
+  const now = deps.now();
   const day = getTodayKey(now);
   const dailyCap = parsePositiveInt(env.DAILY_LLM_CAP, 6000);
 
-  const [discoveredRow, recipesRow, usageRow, starterRows] = await Promise.all([
-    env.DB.prepare("SELECT COUNT(*) AS cnt FROM discovered_chars").first<{ cnt: number }>(),
-    env.DB.prepare("SELECT COUNT(*) AS cnt FROM recipes").first<{ cnt: number }>(),
+  const [counters, usageRow, starterFlavors] = await Promise.all([
+    readGlobalCounters(env.DB, now, deps.enableMemoryCache),
     env.DB.prepare("SELECT llm_calls FROM daily_usage WHERE day = ?")
       .bind(day)
       .first<{ llm_calls: number }>(),
-    env.DB.prepare(
-      "SELECT char, flavor FROM discovered_chars WHERE char IN (?, ?, ?, ?, ?)"
-    )
-      .bind(...STARTER_CHARS)
-      .all<{ char: string; flavor?: string }>(),
+    readStarterFlavors(env.DB, now, deps.enableMemoryCache),
   ]);
-
-  const starterFlavors: Record<string, string> = {};
-  for (const row of starterRows.results ?? []) {
-    if (row.char && typeof row.flavor === "string" && row.flavor.trim()) {
-      starterFlavors[row.char] = row.flavor.trim();
-    }
-  }
 
   const payload: StatsResponse = {
     starterChars: STARTER_CHARS,
     starterFlavors,
     totalPool: TONGYONG_TOTAL_COUNT,
-    totalDiscovered: Number(discoveredRow?.cnt ?? STARTER_CHARS.length),
-    totalRecipes: Number(recipesRow?.cnt ?? 0),
+    totalDiscovered: counters.totalDiscovered,
+    totalRecipes: counters.totalRecipes,
     dailyCapReached: Number(usageRow?.llm_calls ?? 0) >= dailyCap,
   };
   return jsonResponse(payload, 200, allowOrigin);
@@ -522,7 +769,7 @@ async function handleCraft(
 
   if (cached) {
     const [totalDiscovered, flavor] = await Promise.all([
-      countTotalDiscovered(env.DB),
+      countTotalDiscovered(env.DB, now, deps.enableMemoryCache),
       getCharFlavor(env.DB, cached.result_char),
     ]);
     const payload: CraftResponse = {
@@ -561,7 +808,7 @@ async function handleCraft(
         .bind(pairKey)
         .first<RecipeRow>();
       const [totalDiscovered, flavor] = await Promise.all([
-        countTotalDiscovered(env.DB),
+        countTotalDiscovered(env.DB, now, deps.enableMemoryCache),
         getCharFlavor(env.DB, existing?.result_char ?? null),
       ]);
       if (existing) {
@@ -580,6 +827,11 @@ async function handleCraft(
       }
     }
 
+    const delta: CounterDelta = {
+      recipes: 1,
+      nullRecipes: resultChar === null ? 1 : 0,
+    };
+
     let isFirstDiscovery = false;
     let flavor = "";
     if (resultChar) {
@@ -591,13 +843,19 @@ async function handleCraft(
       isFirstDiscovery = (insertDiscovered.meta.changes ?? 0) === 1;
 
       if (isFirstDiscovery) {
+        delta.discovered = 1;
+        const lv = getCharLevel(resultChar);
+        if (lv === 1) delta.l1 = 1;
+        else if (lv === 2) delta.l2 = 1;
+        else if (lv === 3) delta.l3 = 1;
+
         const presetFlavor = await lookupPresetFlavor(env.DB, resultChar);
         if (presetFlavor) {
           flavor = presetFlavor;
           await env.DB.prepare("UPDATE discovered_chars SET flavor = ? WHERE char = ?")
             .bind(flavor, resultChar)
             .run();
-          await deletePresetFlavor(env.DB, resultChar);
+          await deletePresetFlavor(env.DB, resultChar, now);
         } else {
           flavor = await deps.generateFlavor({
             apiKey: env.DEEPSEEK_API_KEY,
@@ -615,7 +873,8 @@ async function handleCraft(
       }
     }
 
-    const totalDiscovered = await countTotalDiscovered(env.DB);
+    await adjustGlobalCounters(env.DB, delta, now);
+    const totalDiscovered = await countTotalDiscovered(env.DB, now, deps.enableMemoryCache);
     const payload: CraftResponse = {
       pairKey,
       a: charA,
@@ -908,18 +1167,38 @@ async function handleAdminOverride(
     return errorResponse("请输入两个合法的通规简体单字。", "INVALID_CHAR", 400, allowOrigin);
   }
 
+  const now = deps.now();
+  const [prevRecipeRow, prevPresetRow] = await Promise.all([
+    env.DB.prepare("SELECT result_char FROM recipes WHERE pair_key = ?")
+      .bind(pair.pairKey)
+      .first<{ result_char: string | null }>(),
+    lookupPresetRecipe(env.DB, pair.pairKey),
+  ]);
+
   if (input.deleteRecipe) {
-    await env.DB.prepare("DELETE FROM recipes WHERE pair_key = ?")
+    const delRec = await env.DB.prepare("DELETE FROM recipes WHERE pair_key = ?")
       .bind(pair.pairKey)
       .run();
+    let presetDeleted = false;
     try {
-      await env.DB.prepare("DELETE FROM preset_recipes WHERE pair_key = ?")
+      const delPreset = await env.DB.prepare("DELETE FROM preset_recipes WHERE pair_key = ?")
         .bind(pair.pairKey)
         .run();
+      presetDeleted = (delPreset.meta.changes ?? 0) > 0;
     } catch {
       // Ignore if preset_recipes table is not present
     }
-    const totalDiscovered = await countTotalDiscovered(env.DB);
+    const recDeleted = (delRec.meta.changes ?? 0) > 0;
+    await adjustGlobalCounters(
+      env.DB,
+      {
+        recipes: recDeleted ? -1 : 0,
+        nullRecipes: recDeleted && prevRecipeRow?.result_char === null ? -1 : 0,
+        presets: presetDeleted ? -1 : 0,
+      },
+      now
+    );
+    const totalDiscovered = await countTotalDiscovered(env.DB, now, deps.enableMemoryCache);
     const payload: AdminOverrideResponse = {
       ok: true,
       deleted: true,
@@ -945,7 +1224,6 @@ async function handleAdminOverride(
     }
   }
 
-  const now = deps.now();
   const reason = resultChar
     ? Array.from(String(input.reason ?? "").replace(/[\r\n\t]/g, "").trim())
         .slice(0, 24)
@@ -957,7 +1235,7 @@ async function handleAdminOverride(
   if (resultChar) {
     // Store admin-overridden recipes in hidden `preset_recipes` and clear any old `recipes` cache
     // so the char is NOT prematurely marked globally discovered (preserving genuine First Discovery 始制).
-    await env.DB.prepare("DELETE FROM recipes WHERE pair_key = ?")
+    const delRec = await env.DB.prepare("DELETE FROM recipes WHERE pair_key = ?")
       .bind(pair.pairKey)
       .run();
     await env.DB.prepare(
@@ -966,6 +1244,17 @@ async function handleAdminOverride(
       .bind(pair.pairKey, pair.charA, pair.charB, resultChar, reason)
       .run();
     hidden = true;
+
+    const recDeleted = (delRec.meta.changes ?? 0) > 0;
+    await adjustGlobalCounters(
+      env.DB,
+      {
+        recipes: recDeleted ? -1 : 0,
+        nullRecipes: recDeleted && prevRecipeRow?.result_char === null ? -1 : 0,
+        presets: prevPresetRow ? 0 : 1,
+      },
+      now
+    );
 
     // Update live flavor if already discovered; otherwise store in hidden `preset_flavors`
     // without touching `discovered_chars` (preserving genuine First Discovery 始制).
@@ -983,7 +1272,10 @@ async function handleAdminOverride(
         await env.DB.prepare("UPDATE discovered_chars SET flavor = ? WHERE char = ?")
           .bind(finalFlavor, resultChar)
           .run();
-        await deletePresetFlavor(env.DB, resultChar);
+        if ((STARTER_CHARS as readonly string[]).includes(resultChar)) {
+          invalidateCounterCache(true);
+        }
+        await deletePresetFlavor(env.DB, resultChar, now);
       } else {
         finalFlavor = existingFlavor;
       }
@@ -999,10 +1291,12 @@ async function handleAdminOverride(
   } else {
     // Explicit "no result" (无果) cannot be stored in preset_recipes (NOT NULL);
     // clear preset_recipes and cache NULL in recipes without touching discovered_chars.
+    let presetDeleted = false;
     try {
-      await env.DB.prepare("DELETE FROM preset_recipes WHERE pair_key = ?")
+      const delPreset = await env.DB.prepare("DELETE FROM preset_recipes WHERE pair_key = ?")
         .bind(pair.pairKey)
         .run();
+      presetDeleted = (delPreset.meta.changes ?? 0) > 0;
     } catch {
       // Ignore if preset_recipes table is not present
     }
@@ -1011,9 +1305,18 @@ async function handleAdminOverride(
     )
       .bind(pair.pairKey, pair.charA, pair.charB, null, "", now)
       .run();
+    await adjustGlobalCounters(
+      env.DB,
+      {
+        recipes: prevRecipeRow ? 0 : 1,
+        nullRecipes: prevRecipeRow?.result_char === null ? 0 : 1,
+        presets: presetDeleted ? -1 : 0,
+      },
+      now
+    );
   }
 
-  const totalDiscovered = await countTotalDiscovered(env.DB);
+  const totalDiscovered = await countTotalDiscovered(env.DB, now, deps.enableMemoryCache);
   const payload: AdminOverrideResponse = {
     ok: true,
     hidden,
@@ -1057,22 +1360,19 @@ async function countTotalPresets(db: D1Database): Promise<number> {
 async function handleAdminVerify(
   request: Request,
   env: Env,
-  allowOrigin: string | null
+  allowOrigin: string | null,
+  deps: Required<WorkerDeps>
 ): Promise<Response> {
   const authErr = await requireAdminAuth(request, env, allowOrigin);
   if (authErr) return authErr;
 
-  const [totalDiscovered, recipesRow, totalPresets] = await Promise.all([
-    countTotalDiscovered(env.DB),
-    env.DB.prepare("SELECT COUNT(*) AS cnt FROM recipes").first<{ cnt: number }>(),
-    countTotalPresets(env.DB),
-  ]);
+  const counters = await readGlobalCounters(env.DB, deps.now(), deps.enableMemoryCache);
 
   const payload: AdminVerifyResponse = {
     ok: true,
-    totalDiscovered,
-    totalRecipes: Number(recipesRow?.cnt ?? 0),
-    totalPresets,
+    totalDiscovered: counters.totalDiscovered,
+    totalRecipes: counters.totalRecipes,
+    totalPresets: counters.totalPresets,
     model: String(env.DEEPSEEK_MODEL || "deepseek-flash").trim(),
   };
   return jsonResponse(payload, 200, allowOrigin);
@@ -1398,13 +1698,17 @@ async function handleAdminFlavor(
     }
   }
 
+  const now = deps.now();
   if (existingRow) {
     await env.DB.prepare("UPDATE discovered_chars SET flavor = ? WHERE char = ?")
       .bind(nextFlavor, target)
       .run();
-    await deletePresetFlavor(env.DB, target);
+    if ((STARTER_CHARS as readonly string[]).includes(target)) {
+      invalidateCounterCache(true);
+    }
+    await deletePresetFlavor(env.DB, target, now);
   } else {
-    await upsertPresetFlavor(env.DB, target, nextFlavor, deps.now());
+    await upsertPresetFlavor(env.DB, target, nextFlavor, now);
   }
 
   const payload: AdminFlavorUpdateResponse = {
@@ -1441,11 +1745,7 @@ async function handleAdminMonitor(
   const dailyLlmCap = parsePositiveInt(env.DAILY_LLM_CAP, 6000);
 
   const [
-    allDiscoveredRows,
-    recipesCountRow,
-    nullRecipesCountRow,
-    totalPresets,
-    totalPresetFlavors,
+    rawCounters,
     todayDiscRow,
     todayRecRow,
     todayUsageRow,
@@ -1453,13 +1753,7 @@ async function handleAdminMonitor(
     recentRecRes,
     usageHistRes,
   ] = await Promise.all([
-    env.DB.prepare("SELECT char FROM discovered_chars").all<{ char: string }>(),
-    env.DB.prepare("SELECT COUNT(*) AS cnt FROM recipes").first<{ cnt: number }>(),
-    env.DB.prepare("SELECT COUNT(*) AS cnt FROM recipes WHERE result_char IS NULL").first<{
-      cnt: number;
-    }>(),
-    countTotalPresets(env.DB),
-    countTotalPresetFlavors(env.DB),
+    readGlobalCounters(env.DB, now, deps.enableMemoryCache),
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM discovered_chars WHERE discovered_at >= ?")
       .bind(todayStartMs)
       .first<{ cnt: number }>(),
@@ -1489,16 +1783,12 @@ async function handleAdminMonitor(
     ).all<{ day: string; llm_calls: number; updated_at: number }>(),
   ]);
 
-  let l1 = 0;
-  let l2 = 0;
-  let l3 = 0;
-  const discoveredList = allDiscoveredRows.results ?? [];
-  for (const row of discoveredList) {
-    const lv = getCharLevel(row.char);
-    if (lv === 1) l1 += 1;
-    else if (lv === 2) l2 += 1;
-    else if (lv === 3) l3 += 1;
-  }
+  const counters = await ensureLevelCountsBackfilled(
+    env.DB,
+    rawCounters,
+    now,
+    deps.enableMemoryCache
+  );
 
   const recentDiscoveries: AdminMonitorDiscoveryItem[] = (recentDiscRes.results ?? []).map((r) => {
     const lv = getCharLevel(r.char);
@@ -1535,16 +1825,20 @@ async function handleAdminMonitor(
     serverTime: now,
     todayKey,
     totalPool: TONGYONG_TOTAL_COUNT,
-    totalDiscovered: discoveredList.length,
-    totalRecipes: Number(recipesCountRow?.cnt ?? 0),
-    totalNullRecipes: Number(nullRecipesCountRow?.cnt ?? 0),
-    totalPresets,
-    totalPresetFlavors,
+    totalDiscovered: counters.totalDiscovered,
+    totalRecipes: counters.totalRecipes,
+    totalNullRecipes: counters.totalNullRecipes,
+    totalPresets: counters.totalPresets,
+    totalPresetFlavors: counters.totalPresetFlavors,
     todayDiscovered: Number(todayDiscRow?.cnt ?? 0),
     todayRecipes: Number(todayRecRow?.cnt ?? 0),
     todayLlmCalls: Number(todayUsageRow?.llm_calls ?? 0),
     dailyLlmCap,
-    levelCounts: { l1, l2, l3 },
+    levelCounts: {
+      l1: counters.l1Discovered,
+      l2: counters.l2Discovered,
+      l3: counters.l3Discovered,
+    },
     recentDiscoveries,
     recentRecipes,
     dailyUsageHistory,
@@ -1685,6 +1979,7 @@ export async function handleWorkerRequest(
     generateReason: overrides.generateReason ?? generateRecipeReason,
     verifyTurnstile: overrides.verifyTurnstile ?? verifyTurnstileToken,
     now: overrides.now ?? (() => Date.now()),
+    enableMemoryCache: overrides.enableMemoryCache ?? false,
   };
 
   const allowOrigin = resolveCorsOrigin(request, env);
@@ -1700,55 +1995,77 @@ export async function handleWorkerRequest(
     return errorResponse("来源域名未被允许访问。", "ORIGIN_FORBIDDEN", 403, null);
   }
 
-  const url = new URL(request.url);
-  if (request.method === "GET" && url.pathname === "/api/health") {
-    return handleHealth(env, allowOrigin);
-  }
-  if (request.method === "GET" && url.pathname === "/api/stats") {
-    return handleStats(env, allowOrigin, deps.now());
-  }
-  if (request.method === "POST" && url.pathname === "/api/flavors") {
-    return handleFlavors(request, env, allowOrigin);
-  }
-  if (request.method === "POST" && url.pathname === "/api/session") {
-    return handleSession(request, env, allowOrigin, deps);
-  }
-  if (request.method === "POST" && url.pathname === "/api/craft") {
-    return handleCraft(request, env, allowOrigin, deps);
-  }
-  if (request.method === "POST" && url.pathname === "/api/admin/verify") {
-    return handleAdminVerify(request, env, allowOrigin);
-  }
-  if (request.method === "POST" && url.pathname === "/api/admin/monitor") {
-    return handleAdminMonitor(request, env, allowOrigin, deps);
-  }
-  if (request.method === "POST" && url.pathname === "/api/admin/char") {
-    return handleAdminChar(request, env, allowOrigin);
-  }
-  if (request.method === "POST" && url.pathname === "/api/admin/flavor") {
-    return handleAdminFlavor(request, env, allowOrigin, deps);
-  }
-  if (request.method === "POST" && url.pathname === "/api/admin/lookup") {
-    return handleAdminLookup(request, env, allowOrigin);
-  }
-  if (request.method === "POST" && url.pathname === "/api/admin/reroll") {
-    return handleAdminReroll(request, env, allowOrigin, deps);
-  }
-  if (request.method === "POST" && url.pathname === "/api/admin/reverse-reroll") {
-    return handleAdminReverseReroll(request, env, allowOrigin, deps);
-  }
-  if (request.method === "POST" && url.pathname === "/api/admin/draft") {
-    return handleAdminDraft(request, env, allowOrigin, deps);
-  }
-  if (request.method === "POST" && url.pathname === "/api/admin/override") {
-    return handleAdminOverride(request, env, allowOrigin, deps);
-  }
+  try {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/api/health") {
+      return await handleHealth(env, allowOrigin);
+    }
+    if (request.method === "GET" && url.pathname === "/api/stats") {
+      return await handleStats(env, allowOrigin, deps);
+    }
+    if (request.method === "POST" && url.pathname === "/api/flavors") {
+      return await handleFlavors(request, env, allowOrigin);
+    }
+    if (request.method === "POST" && url.pathname === "/api/session") {
+      return await handleSession(request, env, allowOrigin, deps);
+    }
+    if (request.method === "POST" && url.pathname === "/api/craft") {
+      return await handleCraft(request, env, allowOrigin, deps);
+    }
+    if (request.method === "POST" && url.pathname === "/api/admin/verify") {
+      return await handleAdminVerify(request, env, allowOrigin, deps);
+    }
+    if (request.method === "POST" && url.pathname === "/api/admin/monitor") {
+      return await handleAdminMonitor(request, env, allowOrigin, deps);
+    }
+    if (request.method === "POST" && url.pathname === "/api/admin/char") {
+      return await handleAdminChar(request, env, allowOrigin);
+    }
+    if (request.method === "POST" && url.pathname === "/api/admin/flavor") {
+      return await handleAdminFlavor(request, env, allowOrigin, deps);
+    }
+    if (request.method === "POST" && url.pathname === "/api/admin/lookup") {
+      return await handleAdminLookup(request, env, allowOrigin);
+    }
+    if (request.method === "POST" && url.pathname === "/api/admin/reroll") {
+      return await handleAdminReroll(request, env, allowOrigin, deps);
+    }
+    if (request.method === "POST" && url.pathname === "/api/admin/reverse-reroll") {
+      return await handleAdminReverseReroll(request, env, allowOrigin, deps);
+    }
+    if (request.method === "POST" && url.pathname === "/api/admin/draft") {
+      return await handleAdminDraft(request, env, allowOrigin, deps);
+    }
+    if (request.method === "POST" && url.pathname === "/api/admin/override") {
+      return await handleAdminOverride(request, env, allowOrigin, deps);
+    }
 
-  return errorResponse("接口路径不存在。", "INVALID_REQUEST", 404, allowOrigin);
+    return errorResponse("接口路径不存在。", "INVALID_REQUEST", 404, allowOrigin);
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err ?? "");
+    console.error("[worker] unhandled request error:", rawMsg);
+    if (/quota|limit|exceeded|rows\s*read|5000000|storage\s*limit/i.test(rawMsg)) {
+      return errorResponse(
+        "数据库读取额度暂时耗尽，请稍后再试或通知作者。",
+        "UPSTREAM_ERROR",
+        503,
+        allowOrigin
+      );
+    }
+    if (/D1_|SQLITE|database/i.test(rawMsg)) {
+      return errorResponse(
+        "数据库服务暂时异常，请稍后重试。",
+        "UPSTREAM_ERROR",
+        503,
+        allowOrigin
+      );
+    }
+    return errorResponse("服务端处理异常，请稍后重试。", "UPSTREAM_ERROR", 500, allowOrigin);
+  }
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    return handleWorkerRequest(request, env);
+    return handleWorkerRequest(request, env, { enableMemoryCache: true });
   },
 };

@@ -41,9 +41,11 @@ import { CanvasBackdropFx, type RippleKind } from "./ui/canvas-fx.ts";
 import { renderChronicleModal } from "./ui/chronicle-modal.ts";
 import { renderStatsModal } from "./ui/stats-modal.ts";
 import {
+  computeElementLeafCounts,
   computePlayerLineage,
   loadSavedTreeBoardHeight,
   mountSynthesisTreeWidget,
+  type SynthesisEdgeInfo,
   type TreeOrientation,
 } from "./ui/synthesis-tree.ts";
 import {
@@ -122,8 +124,10 @@ let activeDetailChar: string | null = null;
 let detailHistory: string[] = [];
 let detailHistoryIndex = -1;
 let detailTreeOpen = false;
+let detailFullscreen = false;
 let detailTreeOrientation: TreeOrientation = "h";
 let detailTreeExpandDup = false;
+let detailTreeLinkDup = false;
 let detailTreeBoardHeight = loadSavedTreeBoardHeight(
   typeof window !== "undefined"
     ? Math.min(520, Math.max(400, Math.round(window.innerHeight * 0.54)))
@@ -763,11 +767,30 @@ function attachCanvasTileEvents(el: HTMLDivElement, tileId: number): void {
   });
 }
 
+function syncDetailFullscreenUi(): void {
+  const modal = document.querySelector<HTMLDivElement>("#detail-modal");
+  const card = modal?.querySelector<HTMLDivElement>(".modal-card-detail");
+  const btn = document.querySelector<HTMLButtonElement>("#detail-fullscreen-btn");
+  modal?.classList.toggle("is-detail-fullscreen", detailFullscreen);
+  card?.classList.toggle("is-fullscreen", detailFullscreen);
+  if (btn) {
+    btn.classList.toggle("is-active", detailFullscreen);
+    btn.title = detailFullscreen ? "退出全屏" : "全屏展开字笺与合成树";
+    btn.setAttribute("aria-label", btn.title);
+    btn.setAttribute("aria-pressed", detailFullscreen ? "true" : "false");
+    btn.innerHTML = detailFullscreen
+      ? `<svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2v4H2M10 2v4h4M6 14v-4H2M10 14v-4h4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/></svg>`
+      : `<svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/></svg>`;
+  }
+}
+
 function resetDetailModalState(): void {
   detailTreeOpen = false;
+  detailFullscreen = false;
   detailHistory = [];
   detailHistoryIndex = -1;
   document.querySelector(".modal-card-detail")?.classList.remove("is-tree-open");
+  syncDetailFullscreenUi();
 }
 
 function renderDetailHeaderNav(): void {
@@ -821,6 +844,102 @@ function navigateDetailHistory(targetIndex: number): void {
     historyMode: "jump",
     jumpIndex: targetIndex,
   });
+}
+
+const ELEMENT_CLASS_MAP: Record<string, string> = {
+  金: "metal",
+  木: "wood",
+  水: "water",
+  火: "fire",
+  土: "earth",
+};
+
+function formatBigIntCompact(n: bigint): string {
+  if (n < 100_000n) return Number(n).toLocaleString("zh-CN");
+  if (n < 100_000_000n) {
+    const val = Number((n * 10n) / 10_000n) / 10;
+    return `${val.toFixed(1).replace(/\.0$/, "")}万`;
+  }
+  if (n < 1_000_000_000_000n) {
+    const val = Number((n * 100n) / 100_000_000n) / 100;
+    return `${val.toFixed(2).replace(/\.?0+$/, "")}亿`;
+  }
+  const s = n.toString();
+  const exp = s.length - 1;
+  const lead = s.slice(0, 1);
+  const frac = s.slice(1, 3);
+  return `${lead}.${frac}e${exp}`;
+}
+
+function renderElementPieSection(
+  char: string,
+  edgeMap: Map<string, SynthesisEdgeInfo>
+): string {
+  const comp = computeElementLeafCounts(char, edgeMap);
+  if (comp.total <= 0n) return "";
+
+  const cx = 54;
+  const cy = 54;
+  const r = 46;
+  const nonZero = comp.shares.filter((s) => s.count > 0n);
+
+  let slicesSvg = "";
+  if (nonZero.length === 1) {
+    const only = nonZero[0];
+    const key = ELEMENT_CLASS_MAP[only.char] ?? "metal";
+    slicesSvg = `<circle class="detail-el-slice is-el-${key}" cx="${cx}" cy="${cy}" r="${r}"><title>${only.char}：${only.count.toString()}（100%）</title></circle>`;
+  } else {
+    let angle = -Math.PI / 2;
+    slicesSvg = nonZero
+      .map((s) => {
+        const sweep = s.ratio * Math.PI * 2;
+        const nextAngle = angle + sweep;
+        const x1 = cx + r * Math.cos(angle);
+        const y1 = cy + r * Math.sin(angle);
+        const x2 = cx + r * Math.cos(nextAngle);
+        const y2 = cy + r * Math.sin(nextAngle);
+        const largeArc = sweep > Math.PI ? 1 : 0;
+        const key = ELEMENT_CLASS_MAP[s.char] ?? "metal";
+        const pct = (s.ratio * 100).toFixed(1);
+        angle = nextAngle;
+        return `<path class="detail-el-slice is-el-${key}" d="M${cx},${cy} L${x1.toFixed(2)},${y1.toFixed(2)} A${r},${r} 0 ${largeArc},1 ${x2.toFixed(2)},${y2.toFixed(2)} Z"><title>${s.char}：${s.count.toString()}（${pct}%）</title></path>`;
+      })
+      .join("");
+  }
+
+  const legendRows = comp.shares
+    .map((s) => {
+      const key = ELEMENT_CLASS_MAP[s.char] ?? "metal";
+      const pct = (s.ratio * 100).toFixed(1);
+      const compactCount = formatBigIntCompact(s.count);
+      const exactStr = s.count.toString();
+      const zeroClass = s.count === 0n ? " is-zero" : "";
+      return `
+        <div class="detail-el-row${zeroClass}" title="${s.char}：${exactStr} 叶（${pct}%）">
+          <span class="detail-el-swatch is-el-${key}"></span>
+          <span class="detail-el-name">${s.char}</span>
+          <span class="detail-el-count">${compactCount}</span>
+          <span class="detail-el-pct">${pct}%</span>
+        </div>
+      `;
+    })
+    .join("");
+
+  const totalCompact = formatBigIntCompact(comp.total);
+  return `
+    <section class="detail-element-panel" aria-label="五行占比">
+      <div class="detail-element-head">
+        <span class="detail-section-title">五行占比</span>
+        <span class="detail-section-sub" title="完全展开重复节点后的五行叶子总数：${comp.total.toString()}">共 ${totalCompact} 叶</span>
+      </div>
+      <div class="detail-element-body">
+        <svg class="detail-el-pie" viewBox="0 0 108 108" width="104" height="104" role="img" aria-label="${escapeHtml(char)} 五行叶子占比饼图">
+          ${slicesSvg}
+        </svg>
+        <div class="detail-el-legend">${legendRows}</div>
+      </div>
+    </section>
+  `;
 }
 
 function openCharDetail(
@@ -917,6 +1036,7 @@ function openCharDetail(
       : "本地配方链未连通至五行";
 
   modalCard.classList.toggle("is-tree-open", detailTreeOpen);
+  syncDetailFullscreenUi();
 
   body.innerHTML = `
     <div id="detail-layout" class="detail-layout${detailTreeOpen ? " is-tree-open" : ""}">
@@ -973,7 +1093,7 @@ function openCharDetail(
           ${canExpandTree ? "" : "disabled"}
         >
           <span class="detail-tree-toggle-main">
-            <span class="detail-section-title">个人合成树</span>
+            <span class="detail-section-title">合成详情</span>
             <span class="detail-section-sub">${escapeHtml(treeSectionSub)}</span>
           </span>
           ${
@@ -982,6 +1102,8 @@ function openCharDetail(
               : ""
           }
         </button>
+
+        ${canExpandTree ? renderElementPieSection(char, lineage.edgeMap) : ""}
 
         <section class="detail-section detail-recipes-section">
           <div class="detail-section-head">
@@ -1021,6 +1143,7 @@ function openCharDetail(
       edgeMap: lineage.edgeMap,
       orientation: detailTreeOrientation,
       expandDuplicates: detailTreeExpandDup,
+      linkDuplicates: detailTreeLinkDup,
       boardHeight: detailTreeBoardHeight,
       showSourceLegend: false,
       onOrientationChange: (o) => {
@@ -1028,6 +1151,9 @@ function openCharDetail(
       },
       onExpandDuplicatesChange: (v) => {
         detailTreeExpandDup = v;
+      },
+      onLinkDuplicatesChange: (v) => {
+        detailTreeLinkDup = v;
       },
       onBoardHeightChange: (h) => {
         detailTreeBoardHeight = h;
@@ -1464,7 +1590,12 @@ function mountApp(): void {
             <span class="modal-title">字笺详情</span>
             <div id="detail-nav" class="detail-nav"></div>
           </div>
-          <button class="modal-close" data-close-modal="detail-modal" type="button">×</button>
+          <div class="modal-header-actions">
+            <button id="detail-fullscreen-btn" class="modal-action-btn" type="button" title="全屏展开字笺与合成树" aria-label="全屏展开字笺与合成树" aria-pressed="false">
+              <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/></svg>
+            </button>
+            <button class="modal-close" data-close-modal="detail-modal" type="button">×</button>
+          </div>
         </div>
         <div id="detail-body"></div>
       </div>
@@ -1589,8 +1720,13 @@ function mountApp(): void {
         e.preventDefault();
         navigateDetailHistory(detailHistoryIndex + 1);
       } else if (e.key === "Escape") {
-        resetDetailModalState();
-        detailModal.classList.remove("is-open");
+        if (detailFullscreen) {
+          detailFullscreen = false;
+          syncDetailFullscreenUi();
+        } else {
+          resetDetailModalState();
+          detailModal.classList.remove("is-open");
+        }
       }
       return;
     }
@@ -1747,6 +1883,17 @@ function mountApp(): void {
   });
 
   document.querySelector<HTMLButtonElement>("#save-btn")?.addEventListener("click", openSaveModal);
+
+  document.querySelector<HTMLButtonElement>("#detail-fullscreen-btn")?.addEventListener("click", () => {
+    detailFullscreen = !detailFullscreen;
+    syncDetailFullscreenUi();
+    if (detailFullscreen && !detailTreeOpen) {
+      const toggleBtn = document.querySelector<HTMLButtonElement>("#detail-tree-toggle");
+      if (toggleBtn && !toggleBtn.disabled) {
+        toggleBtn.click();
+      }
+    }
+  });
 
   document.querySelectorAll<HTMLElement>("[data-close-modal]").forEach((btn) => {
     btn.addEventListener("click", () => {

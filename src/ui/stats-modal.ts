@@ -28,6 +28,22 @@ function formatShortDate(ts: number): string {
   }
 }
 
+export interface DepthBin {
+  minDepth: number;
+  maxDepth: number;
+  label: string;
+  count: number;
+  chars: string[];
+}
+
+export interface HeatmapBin {
+  start: number;
+  end: number;
+  count: number;
+  capacity: number;
+  chars: string[];
+}
+
 export interface PlayerStatsSummary {
   totalDiscovered: number;
   totalPool: number;
@@ -40,20 +56,66 @@ export interface PlayerStatsSummary {
   chronicleTotal: number;
   levelCounts: { l1: number; l2: number; l3: number };
   depthHistogram: Array<{ depth: number; count: number }>;
+  depthBins: DepthBin[];
   maxDepth: number;
   meanDepth: number;
-  heatmapBins: Array<{ start: number; end: number; count: number; capacity: number }>;
+  heatmapBins: HeatmapBin[];
   timelinePoints: Array<{ ts: number; count: number }>;
   topHubs: Array<{ char: string; count: number }>;
+}
+
+export function buildAdaptiveDepthBins(
+  depthCharsMap: Map<number, string[]>,
+  maxDepth: number
+): DepthBin[] {
+  const bins: DepthBin[] = [];
+  const d0Chars = [...(depthCharsMap.get(0) ?? [])];
+  bins.push({
+    minDepth: 0,
+    maxDepth: 0,
+    label: "D0",
+    count: d0Chars.length,
+    chars: d0Chars,
+  });
+
+  if (maxDepth <= 0) return bins;
+
+  let step = 1;
+  if (maxDepth <= 15) step = 1;
+  else if (maxDepth <= 30) step = 2;
+  else if (maxDepth <= 45) step = 3;
+  else if (maxDepth <= 80) step = 5;
+  else if (maxDepth <= 160) step = 10;
+  else step = Math.ceil(maxDepth / 15 / 10) * 10;
+
+  for (let start = 1; start <= maxDepth; start += step) {
+    const end = Math.min(maxDepth, start + step - 1);
+    const chars: string[] = [];
+    for (let d = start; d <= end; d += 1) {
+      const list = depthCharsMap.get(d);
+      if (list && list.length > 0) {
+        chars.push(...list);
+      }
+    }
+    bins.push({
+      minDepth: start,
+      maxDepth: end,
+      label: start === end ? `D${start}` : `${start}–${end}`,
+      count: chars.length,
+      chars,
+    });
+  }
+
+  return bins;
 }
 
 export function computePlayerStats(state: LocalSaveState): PlayerStatsSummary {
   const levelCounts = { l1: 0, l2: 0, l3: 0 };
   const binCount = 81;
-  const heatmapBins = Array.from({ length: binCount }, (_, idx) => {
+  const heatmapBins: HeatmapBin[] = Array.from({ length: binCount }, (_, idx) => {
     const start = idx * 100 + 1;
     const end = idx === binCount - 1 ? TONGYONG_TOTAL_COUNT : (idx + 1) * 100;
-    return { start, end, count: 0, capacity: end - start + 1 };
+    return { start, end, count: 0, capacity: end - start + 1, chars: [] };
   });
 
   for (const ch of state.discovered) {
@@ -66,6 +128,12 @@ export function computePlayerStats(state: LocalSaveState): PlayerStatsSummary {
     if (tyIdx >= 1 && tyIdx <= TONGYONG_TOTAL_COUNT) {
       const binIdx = Math.min(binCount - 1, Math.floor((tyIdx - 1) / 100));
       heatmapBins[binIdx].count += 1;
+      heatmapBins[binIdx].chars.push(ch);
+    }
+  }
+  for (const bin of heatmapBins) {
+    if (bin.chars.length > 1) {
+      bin.chars.sort((a, b) => getTongyongIndex(a) - getTongyongIndex(b));
     }
   }
 
@@ -117,18 +185,28 @@ export function computePlayerStats(state: LocalSaveState): PlayerStatsSummary {
   let depthSum = 0;
   let depthChars = 0;
   const depthBuckets = new Map<number, number>();
+  const depthCharsMap = new Map<number, string[]>();
   for (const ch of state.discovered) {
     const d = depth.get(ch);
     if (d === undefined) continue;
     depthBuckets.set(d, (depthBuckets.get(d) ?? 0) + 1);
+    const list = depthCharsMap.get(d);
+    if (list) list.push(ch);
+    else depthCharsMap.set(d, [ch]);
     if (d > maxDepth) maxDepth = d;
     depthSum += d;
     depthChars += 1;
+  }
+  for (const list of depthCharsMap.values()) {
+    if (list.length > 1) {
+      list.sort((a, b) => getTongyongIndex(a) - getTongyongIndex(b));
+    }
   }
   const depthHistogram: Array<{ depth: number; count: number }> = [];
   for (let d = 0; d <= maxDepth; d += 1) {
     depthHistogram.push({ depth: d, count: depthBuckets.get(d) ?? 0 });
   }
+  const depthBins = buildAdaptiveDepthBins(depthCharsMap, maxDepth);
 
   // Cumulative discovery timeline by first time each result char appeared in local recipes
   const firstSeenTs = new Map<string, number>();
@@ -176,6 +254,7 @@ export function computePlayerStats(state: LocalSaveState): PlayerStatsSummary {
     chronicleTotal: CHRONICLE_MILESTONES.length,
     levelCounts,
     depthHistogram,
+    depthBins,
     maxDepth,
     meanDepth: depthChars > 0 ? depthSum / depthChars : 0,
     heatmapBins,
@@ -230,19 +309,19 @@ function buildRingGaugeSvg(
     </svg>`;
 }
 
-function buildDepthChartSvg(histogram: Array<{ depth: number; count: number }>): string {
-  const w = 520;
-  const h = 152;
-  const padL = 28;
+function buildDepthChartSvg(bins: DepthBin[]): string {
+  const w = 620;
+  const h = 160;
+  const padL = 22;
   const padR = 14;
-  const padT = 20;
-  const padB = 26;
+  const padT = 22;
+  const padB = 28;
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
-  const maxVal = Math.max(1, ...histogram.map((b) => b.count));
-  const n = Math.max(1, histogram.length);
+  const maxVal = Math.max(1, ...bins.map((b) => b.count));
+  const n = Math.max(1, bins.length);
   const slotW = plotW / n;
-  const barW = Math.min(34, Math.max(10, slotW * 0.64));
+  const barW = Math.min(34, Math.max(12, slotW * 0.64));
 
   const gridLines = [0.25, 0.5, 0.75, 1]
     .map((ratio) => {
@@ -251,19 +330,22 @@ function buildDepthChartSvg(histogram: Array<{ depth: number; count: number }>):
     })
     .join("");
 
-  const bars = histogram
+  const bars = bins
     .map((item, idx) => {
       const bh = item.count > 0 ? Math.max(3, (item.count / maxVal) * plotH) : 0;
-      const cx = padL + slotW * idx + slotW / 2;
+      const slotX = padL + slotW * idx;
+      const cx = slotX + slotW / 2;
       const x = cx - barW / 2;
       const y = padT + plotH - bh;
-      const fill = item.depth === 0 ? "var(--accent-gold)" : "var(--accent-jade)";
+      const fill = item.minDepth === 0 && item.maxDepth === 0 ? "var(--accent-gold)" : "var(--accent-jade)";
+      const labelFontSize = n > 14 ? 9.5 : 10.5;
       return `
-        <g>
-          <title>第 ${item.depth} 层：${item.count} 字</title>
-          <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" fill="${fill}" />
-          ${item.count > 0 ? `<text x="${cx.toFixed(1)}" y="${(y - 4).toFixed(1)}" text-anchor="middle" fill="var(--ink-secondary)" font-size="10">${item.count}</text>` : ""}
-          <text x="${cx.toFixed(1)}" y="${h - 8}" text-anchor="middle" fill="var(--ink-muted)" font-size="10">D${item.depth}</text>
+        <g class="stats-depth-bin" data-depth-idx="${idx}" tabindex="0" role="button" aria-label="${escapeHtml(item.label)}：${item.count} 字">
+          <rect class="stats-depth-hit" x="${(slotX + 1).toFixed(1)}" y="${padT - 6}" width="${Math.max(4, slotW - 2).toFixed(1)}" height="${(plotH + padB + 4).toFixed(1)}" />
+          <rect class="stats-depth-bar" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" fill="${fill}" />
+          ${item.count > 0 ? `<text class="stats-depth-val" x="${cx.toFixed(1)}" y="${(y - 5).toFixed(1)}" text-anchor="middle" fill="var(--ink-secondary)" font-size="10">${item.count}</text>` : ""}
+          <text class="stats-depth-lbl" x="${cx.toFixed(1)}" y="${h - 9}" text-anchor="middle" fill="var(--ink-muted)" font-size="${labelFontSize}">${escapeHtml(item.label)}</text>
+          <rect class="stats-depth-underline" x="${(cx - Math.min(barW * 0.6, 12)).toFixed(1)}" y="${h - 4}" width="${(Math.min(barW * 0.6, 12) * 2).toFixed(1)}" height="2" />
         </g>`;
     })
     .join("");
@@ -276,9 +358,7 @@ function buildDepthChartSvg(histogram: Array<{ depth: number; count: number }>):
     </svg>`;
 }
 
-function buildHeatmapSvg(
-  bins: Array<{ start: number; end: number; count: number; capacity: number }>
-): string {
+function buildHeatmapSvg(bins: HeatmapBin[]): string {
   const w = 780;
   const h = 84;
   const padL = 8;
@@ -302,10 +382,9 @@ function buildHeatmapSvg(
       const color = idx < 35 ? "var(--accent-jade)" : idx < 65 ? "var(--accent-gold)" : "var(--accent-cinnabar)";
       const opacity = ratio > 0 ? (0.35 + ratio * 0.65).toFixed(2) : "0";
       return `
-        <g class="stats-heat-bin" data-heat-idx="${idx}">
-          <title>#${String(b.start).padStart(4, "0")}–#${String(b.end).padStart(4, "0")}：已解锁 ${b.count} / ${b.capacity} 字</title>
-          <rect x="${x.toFixed(1)}" y="${padT}" width="${barW.toFixed(1)}" height="${plotH}" fill="var(--bg-panel)" />
-          ${fillH > 0 ? `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${fillH.toFixed(1)}" fill="${color}" fill-opacity="${opacity}" />` : ""}
+        <g class="stats-heat-bin" data-heat-idx="${idx}" tabindex="0" role="button" aria-label="#${String(b.start).padStart(4, "0")}–#${String(b.end).padStart(4, "0")}：已解锁 ${b.count} / ${b.capacity} 字">
+          <rect class="stats-heat-track" x="${x.toFixed(1)}" y="${padT}" width="${barW.toFixed(1)}" height="${plotH}" fill="var(--bg-panel)" />
+          ${fillH > 0 ? `<rect class="stats-heat-fill" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${fillH.toFixed(1)}" fill="${color}" fill-opacity="${opacity}" />` : ""}
         </g>`;
     })
     .join("");
@@ -431,22 +510,27 @@ export function renderStatsModal(bodyEl: HTMLElement, options: StatsModalOptions
 
           <div class="stats-kpi-grid">
             <div class="stats-kpi">
-              <span class="stats-kpi-label">个人已收</span>
+              <span class="stats-kpi-label">个人收录</span>
               <span class="stats-kpi-val">${s.totalDiscovered}</span>
               <span class="stats-kpi-note">距大成尚余 ${s.totalPool - s.totalDiscovered} 字</span>
             </div>
             <div class="stats-kpi">
-              <span class="stats-kpi-label">全服始制</span>
+              <span class="stats-kpi-label">全服收录</span>
+              <span class="stats-kpi-val">${globalStats ? globalStats.totalDiscovered : "—"}</span>
+              <span class="stats-kpi-note">${globalStats && worldPct !== null ? `占通规 ${worldPct.toFixed(2)}%` : "离线暂不可用"}</span>
+            </div>
+            <div class="stats-kpi">
+              <span class="stats-kpi-label">已知配方</span>
+              <span class="stats-kpi-val">${totalAttempts}</span>
+              <span class="stats-kpi-note">${s.successRecipes} 成功 · ${s.failedPairs} 失败（${successRate}${successRate === "—" ? "" : "%"}）</span>
+            </div>
+            <div class="stats-kpi">
+              <span class="stats-kpi-label">始制文字</span>
               <span class="stats-kpi-val">${s.firstCount}</span>
               <span class="stats-kpi-note">占个人字库 ${firstRate}%</span>
             </div>
             <div class="stats-kpi">
-              <span class="stats-kpi-label">已探组合</span>
-              <span class="stats-kpi-val">${totalAttempts}</span>
-              <span class="stats-kpi-note">${s.successRecipes} 成 · ${s.failedPairs} ✕（${successRate}${successRate === "—" ? "" : "%"}）</span>
-            </div>
-            <div class="stats-kpi">
-              <span class="stats-kpi-label">个人最深</span>
+              <span class="stats-kpi-label">最大深度</span>
               <span class="stats-kpi-val">D${s.maxDepth}</span>
               <span class="stats-kpi-note">平均层深 ${s.meanDepth.toFixed(2)}</span>
             </div>
@@ -455,24 +539,25 @@ export function renderStatsModal(bodyEl: HTMLElement, options: StatsModalOptions
               <span class="stats-kpi-val">${s.chronicleDone} / ${s.chronicleTotal}</span>
               <span class="stats-kpi-note">已完成 ${Math.round((s.chronicleDone / s.chronicleTotal) * 100)}%</span>
             </div>
-            <div class="stats-kpi">
-              <span class="stats-kpi-label">书签收藏</span>
-              <span class="stats-kpi-val">${s.bookmarkCount}</span>
-              <span class="stats-kpi-note">${globalStats ? `全服已开 ${globalStats.totalDiscovered} 字` : "离线统计"}</span>
-            </div>
           </div>
         </div>
       </section>
 
       <section class="stats-card">
         <div class="stats-card-head">
-          <span class="stats-card-title">通规一二三级字统计</span>
-          <span class="stats-card-sub">个人字库构成：一级 ${shareL1.toFixed(1)}% · 二级 ${shareL2.toFixed(1)}% · 三级 ${shareL3.toFixed(1)}%</span>
+          <span class="stats-card-title">通规分级统计</span>
         </div>
-        <div class="stats-stack-bar" title="个人字库按通规等级构成比例">
-          <div class="stats-stack-seg is-l1" style="width:${shareL1.toFixed(2)}%"></div>
-          <div class="stats-stack-seg is-l2" style="width:${shareL2.toFixed(2)}%"></div>
-          <div class="stats-stack-seg is-l3" style="width:${shareL3.toFixed(2)}%"></div>
+        <div class="stats-stack-wrap">
+          <div class="stats-stack-bar" title="个人字库按通规等级构成比例">
+            <div class="stats-stack-seg is-l1" style="width:${shareL1.toFixed(2)}%"></div>
+            <div class="stats-stack-seg is-l2" style="width:${shareL2.toFixed(2)}%"></div>
+            <div class="stats-stack-seg is-l3" style="width:${shareL3.toFixed(2)}%"></div>
+          </div>
+          <div class="stats-stack-pcts" aria-label="各分级占比">
+            <span class="stats-stack-pct is-l1" style="flex:${Math.max(shareL1, 1).toFixed(2)} 1 auto"><i class="stats-stack-dot"></i>${shareL1.toFixed(1)}%</span>
+            <span class="stats-stack-pct is-l2" style="flex:${Math.max(shareL2, 1).toFixed(2)} 1 auto"><i class="stats-stack-dot"></i>${shareL2.toFixed(1)}%</span>
+            <span class="stats-stack-pct is-l3" style="flex:${Math.max(shareL3, 0.5).toFixed(2)} 0 auto"><i class="stats-stack-dot"></i>${shareL3.toFixed(1)}%</span>
+          </div>
         </div>
         <div class="stats-level-rows">
           <div class="stats-level-item">
@@ -501,33 +586,32 @@ export function renderStatsModal(bodyEl: HTMLElement, options: StatsModalOptions
 
       <section class="stats-card">
         <div class="stats-card-head">
-          <span class="stats-card-title">通规 8105 字表密度星图</span>
-          <span id="stats-heat-tip" class="stats-card-sub">每柱代表 100 个通规顺位字，悬停或轻触查看区间</span>
+          <span class="stats-card-title">通规密度星图</span>
         </div>
         <div class="stats-svg-wrap">${buildHeatmapSvg(s.heatmapBins)}</div>
+        <div id="stats-heat-detail" class="stats-bin-detail" hidden></div>
       </section>
 
       <section class="stats-card">
         <div class="stats-card-head">
-          <span class="stats-card-title">个人合成深度分布</span>
-          <span class="stats-card-sub">从五行本元（D0）起算的最短步深 · 均深 ${s.meanDepth.toFixed(2)}</span>
+          <span class="stats-card-title">合成深度分布</span>
+          <span class="stats-card-sub">均深 ${s.meanDepth.toFixed(2)}</span>
         </div>
-        <div class="stats-svg-wrap">${buildDepthChartSvg(s.depthHistogram)}</div>
+        <div class="stats-svg-wrap">${buildDepthChartSvg(s.depthBins)}</div>
+        <div id="stats-depth-detail" class="stats-bin-detail" hidden></div>
       </section>
 
       <div class="stats-two-col">
         <section class="stats-card">
           <div class="stats-card-head">
             <span class="stats-card-title">探索成长曲线</span>
-            <span class="stats-card-sub">累计解锁趋势</span>
           </div>
           <div class="stats-svg-wrap">${buildTimelineSvg(s.timelinePoints)}</div>
         </section>
 
         <section class="stats-card">
           <div class="stats-card-head">
-            <span class="stats-card-title">高频造字枢纽</span>
-            <span class="stats-card-sub">作为原料参合次数 Top 8</span>
+            <span class="stats-card-title">参与合成次数</span>
           </div>
           ${hubsHtml}
         </section>
@@ -535,24 +619,143 @@ export function renderStatsModal(bodyEl: HTMLElement, options: StatsModalOptions
     </div>
   `;
 
-  const heatTip = bodyEl.querySelector<HTMLSpanElement>("#stats-heat-tip");
-  bodyEl.querySelectorAll<SVGGElement>("[data-heat-idx]").forEach((g) => {
-    const updateTip = () => {
+  const bindCharButtons = (scope: ParentNode) => {
+    scope.querySelectorAll<HTMLButtonElement>("[data-stats-char]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const ch = btn.dataset.statsChar ?? "";
+        if (ch && onOpenChar) onOpenChar(ch);
+      });
+    });
+  };
+  bindCharButtons(bodyEl);
+
+  const DEFAULT_EXAMPLE_LIMIT = 24;
+  const renderBinDetail = (
+    host: HTMLElement,
+    title: string,
+    summary: string,
+    chars: string[],
+    onClose: () => void,
+    showAll = false
+  ) => {
+    host.hidden = false;
+    const shown = showAll ? chars : chars.slice(0, DEFAULT_EXAMPLE_LIMIT);
+    const remaining = chars.length - shown.length;
+    const chipsHtml =
+      chars.length === 0
+        ? `<span class="stats-bin-empty">此区间暂未收录汉字。</span>`
+        : `${shown
+            .map(
+              (ch) =>
+                `<button class="stats-example-chip" type="button" data-stats-char="${escapeHtml(ch)}" title="查看「${escapeHtml(ch)}」字笺">${escapeHtml(ch)}</button>`
+            )
+            .join("")}${
+            remaining > 0
+              ? `<button class="stats-example-more" type="button" data-stats-more="1">展开其余 ${remaining} 字</button>`
+              : ""
+          }`;
+
+    host.innerHTML = `
+      <div class="stats-bin-detail-head">
+        <span class="stats-bin-detail-title"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(summary)}</span></span>
+        <button class="stats-bin-close" type="button" aria-label="收起例字">×</button>
+      </div>
+      <div class="stats-example-list">${chipsHtml}</div>
+    `;
+
+    bindCharButtons(host);
+    host.querySelector<HTMLButtonElement>(".stats-bin-close")?.addEventListener("click", onClose);
+    host.querySelector<HTMLButtonElement>("[data-stats-more]")?.addEventListener("click", () => {
+      renderBinDetail(host, title, summary, chars, onClose, true);
+    });
+  };
+
+  // Heatmap click-to-inspect examples
+  const heatDetail = bodyEl.querySelector<HTMLDivElement>("#stats-heat-detail");
+  const heatGroups = Array.from(bodyEl.querySelectorAll<SVGGElement>("[data-heat-idx]"));
+  let selectedHeatIdx: number | null = null;
+  const closeHeatDetail = () => {
+    selectedHeatIdx = null;
+    heatGroups.forEach((el) => el.classList.remove("is-selected"));
+    if (heatDetail) {
+      heatDetail.hidden = true;
+      heatDetail.innerHTML = "";
+    }
+  };
+  heatGroups.forEach((g) => {
+    const activate = () => {
       const idx = Number(g.dataset.heatIdx);
       const bin = s.heatmapBins[idx];
-      if (!bin || !heatTip) return;
+      if (!bin || !heatDetail) return;
+      if (selectedHeatIdx === idx) {
+        closeHeatDetail();
+        return;
+      }
+      selectedHeatIdx = idx;
+      heatGroups.forEach((el) => el.classList.toggle("is-selected", Number(el.dataset.heatIdx) === idx));
       const a = String(bin.start).padStart(4, "0");
       const b = String(bin.end).padStart(4, "0");
-      heatTip.textContent = `#${a}–#${b}：已解锁 ${bin.count} / ${bin.capacity} 字（${Math.round((bin.count / bin.capacity) * 100)}%）`;
+      const pct = Math.round((bin.count / Math.max(1, bin.capacity)) * 100);
+      renderBinDetail(
+        heatDetail,
+        `#${a}–#${b}`,
+        `已解锁 ${bin.count} / ${bin.capacity} 字（${pct}%）`,
+        bin.chars,
+        closeHeatDetail
+      );
     };
-    g.addEventListener("mouseenter", updateTip);
-    g.addEventListener("click", updateTip);
+    g.addEventListener("click", activate);
+    g.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        activate();
+      }
+    });
   });
 
-  bodyEl.querySelectorAll<HTMLButtonElement>("[data-stats-char]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const ch = btn.dataset.statsChar ?? "";
-      if (ch && onOpenChar) onOpenChar(ch);
+  // Depth histogram click-to-inspect examples
+  const depthDetail = bodyEl.querySelector<HTMLDivElement>("#stats-depth-detail");
+  const depthGroups = Array.from(bodyEl.querySelectorAll<SVGGElement>("[data-depth-idx]"));
+  let selectedDepthIdx: number | null = null;
+  const closeDepthDetail = () => {
+    selectedDepthIdx = null;
+    depthGroups.forEach((el) => el.classList.remove("is-selected"));
+    if (depthDetail) {
+      depthDetail.hidden = true;
+      depthDetail.innerHTML = "";
+    }
+  };
+  depthGroups.forEach((g) => {
+    const activate = () => {
+      const idx = Number(g.dataset.depthIdx);
+      const bin = s.depthBins[idx];
+      if (!bin || !depthDetail) return;
+      if (selectedDepthIdx === idx) {
+        closeDepthDetail();
+        return;
+      }
+      selectedDepthIdx = idx;
+      depthGroups.forEach((el) => el.classList.toggle("is-selected", Number(el.dataset.depthIdx) === idx));
+      const title =
+        bin.minDepth === bin.maxDepth
+          ? bin.minDepth === 0
+            ? "D0（五行本元）"
+            : `第 ${bin.minDepth} 层（D${bin.minDepth}）`
+          : `第 ${bin.minDepth}–${bin.maxDepth} 层（D${bin.minDepth}–D${bin.maxDepth}）`;
+      renderBinDetail(
+        depthDetail,
+        title,
+        `共 ${bin.count} 字`,
+        bin.chars,
+        closeDepthDetail
+      );
+    };
+    g.addEventListener("click", activate);
+    g.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        activate();
+      }
     });
   });
 }

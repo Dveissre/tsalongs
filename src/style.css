@@ -18,6 +18,11 @@
   --line-strong: #1c1a18;
   --tile-bg: #fbf9f5;
   --tile-shadow: 0 2px 6px rgba(28, 26, 24, 0.08);
+  --el-metal: #c59a38;
+  --el-wood: #2f7054;
+  --el-water: #3a6b8c;
+  --el-fire: #b84232;
+  --el-earth: #8e6849;
   --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", serif;
   --font-sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
@@ -42,6 +47,11 @@
   --line-strong: #ede8df;
   --tile-bg: #25221e;
   --tile-shadow: 0 2px 8px rgba(0, 0, 0, 0.38);
+  --el-metal: #d8ae4c;
+  --el-wood: #4da481;
+  --el-water: #5591b8;
+  --el-fire: #dc6352;
+  --el-earth: #b28661;
 }
 
 :root[data-theme="high-contrast"] {
@@ -64,6 +74,11 @@
   --line-strong: #000000;
   --tile-bg: #ffffff;
   --tile-shadow: none;
+  --el-metal: #a67000;
+  --el-wood: #006633;
+  --el-water: #004799;
+  --el-fire: #c21807;
+  --el-earth: #6e4526;
 }
 
 :root[data-theme="high-contrast"] .canvas-tile,
@@ -756,6 +771,10 @@ textarea {
   transition: max-width 220ms cubic-bezier(0.22, 1, 0.36, 1), min-height 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.modal-backdrop.is-detail-fullscreen {
+  padding: 0;
+}
+
 .modal-card-detail.is-tree-open {
   max-width: min(1040px, 92vw);
   min-height: min(78vh, 660px);
@@ -764,11 +783,63 @@ textarea {
   flex-direction: column;
 }
 
-.modal-card-detail.is-tree-open #detail-body {
+.modal-card-detail.is-fullscreen {
+  width: 100vw;
+  max-width: 100vw;
+  height: 100dvh;
+  min-height: 100dvh;
+  max-height: 100dvh;
+  border: none;
+  box-shadow: none;
+  padding: 16px 22px 18px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.modal-card-detail.is-tree-open #detail-body,
+.modal-card-detail.is-fullscreen #detail-body {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+.modal-card-detail.is-fullscreen .detail-layout {
+  flex: 1;
+  min-height: 0;
+}
+
+.modal-card-detail.is-fullscreen .detail-layout.is-tree-open {
+  grid-template-columns: minmax(310px, 355px) minmax(0, 1fr);
+}
+
+.modal-card-detail.is-fullscreen .detail-main-col {
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.modal-card-detail.is-fullscreen .detail-tree-pane {
+  flex: 1;
+  min-height: 0;
+}
+
+.modal-card-detail.is-fullscreen #detail-tree-host,
+.modal-card-detail.is-fullscreen .stree-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.modal-card-detail.is-fullscreen .stree-viewport {
+  flex: 1;
+  min-height: 0;
+  height: auto !important;
+}
+
+.modal-card-detail.is-fullscreen .stree-resizer {
+  display: none;
 }
 
 .recipe-row-head {
@@ -1073,6 +1144,14 @@ textarea {
   letter-spacing: 0.08em;
 }
 
+.modal-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.modal-action-btn,
 .modal-close {
   border: 1px solid var(--line-subtle);
   background: var(--tile-bg);
@@ -1080,6 +1159,21 @@ textarea {
   height: 26px;
   cursor: pointer;
   color: var(--ink-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.modal-action-btn:hover,
+.modal-close:hover {
+  border-color: var(--ink-primary);
+}
+
+.modal-action-btn.is-active {
+  border-color: var(--accent-jade);
+  color: var(--accent-jade);
+  background: var(--jade-bg);
 }
 
 /* ==================== Redesigned Character Slip (字笺详情) ==================== */
@@ -1174,6 +1268,124 @@ textarea {
   font-weight: 600;
   color: var(--accent-jade);
   white-space: nowrap;
+}
+
+.detail-element-panel {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 13px;
+  border: 1px solid var(--line-subtle);
+  background: var(--tile-bg);
+}
+
+.detail-layout.is-tree-open .detail-element-panel {
+  display: flex;
+}
+
+.detail-element-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.detail-element-body {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.detail-el-pie {
+  flex-shrink: 0;
+  display: block;
+}
+
+.detail-el-slice {
+  stroke: var(--tile-bg);
+  stroke-width: 1.25;
+  transition: opacity 140ms ease;
+}
+
+.detail-el-slice:hover {
+  opacity: 0.86;
+}
+
+.detail-el-slice.is-el-metal,
+.detail-el-swatch.is-el-metal {
+  fill: var(--el-metal);
+  background: var(--el-metal);
+}
+
+.detail-el-slice.is-el-wood,
+.detail-el-swatch.is-el-wood {
+  fill: var(--el-wood);
+  background: var(--el-wood);
+}
+
+.detail-el-slice.is-el-water,
+.detail-el-swatch.is-el-water {
+  fill: var(--el-water);
+  background: var(--el-water);
+}
+
+.detail-el-slice.is-el-fire,
+.detail-el-swatch.is-el-fire {
+  fill: var(--el-fire);
+  background: var(--el-fire);
+}
+
+.detail-el-slice.is-el-earth,
+.detail-el-swatch.is-el-earth {
+  fill: var(--el-earth);
+  background: var(--el-earth);
+}
+
+.detail-el-legend {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.detail-el-row {
+  display: grid;
+  grid-template-columns: 10px 20px 1fr auto;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--ink-primary);
+}
+
+.detail-el-row.is-zero {
+  opacity: 0.42;
+}
+
+.detail-el-swatch {
+  width: 9px;
+  height: 9px;
+  display: inline-block;
+}
+
+.detail-el-name {
+  font-family: var(--font-serif);
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.detail-el-count {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-secondary);
+}
+
+.detail-el-pct {
+  min-width: 42px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
 }
 
 .detail-tree-pane-head {
@@ -1551,6 +1763,20 @@ textarea {
   .modal-card-detail.is-tree-open {
     min-height: auto;
   }
+  .modal-card-detail.is-fullscreen {
+    min-height: 100dvh;
+    overflow-y: auto;
+  }
+  .modal-card-detail.is-fullscreen .detail-layout.is-tree-open {
+    grid-template-columns: minmax(0, 1fr);
+    flex: 0 0 auto;
+  }
+  .modal-card-detail.is-fullscreen .detail-main-col {
+    overflow-y: visible;
+  }
+  .modal-card-detail.is-fullscreen .stree-viewport {
+    min-height: 58dvh;
+  }
   .detail-layout.is-tree-open {
     grid-template-columns: minmax(0, 1fr);
     gap: 16px;
@@ -1718,7 +1944,17 @@ textarea {
     padding: 10px;
   }
 
+  .modal-backdrop.is-detail-fullscreen {
+    padding: 0;
+  }
+
   .modal-card-detail {
     max-height: 92dvh;
+  }
+
+  .modal-card-detail.is-fullscreen {
+    max-height: 100dvh;
+    height: 100dvh;
+    padding: 12px 14px 14px;
   }
 }
