@@ -16,6 +16,8 @@ import type {
   AdminRerollResponse,
   AdminReverseCandidate,
   AdminReverseRerollResponse,
+  AdminRuntimeConfigResponse,
+  AdminRuntimeConfigUpdateRequest,
   AdminSynthesisStep,
   AdminSynthesisTreeNode,
   AdminVerifyResponse,
@@ -105,10 +107,17 @@ interface CounterDelta {
 const MEMORY_CACHE_TTL_MS = 15_000;
 let cachedCounters: { value: GlobalCounters; fetchedAt: number } | null = null;
 let cachedStarterFlavors: { value: Record<string, string>; fetchedAt: number } | null = null;
+let cachedRuntimeConfigRow: {
+  dailyLlmCapOverride: number | null;
+  ipRateLimitMaxOverride: number | null;
+  updatedAt: number;
+  fetchedAt: number;
+} | null = null;
 
 export function resetWorkerRuntimeCache(): void {
   cachedCounters = null;
   cachedStarterFlavors = null;
+  cachedRuntimeConfigRow = null;
 }
 
 function invalidateCounterCache(includeStarterFlavors = false): void {
@@ -116,6 +125,102 @@ function invalidateCounterCache(includeStarterFlavors = false): void {
   if (includeStarterFlavors) {
     cachedStarterFlavors = null;
   }
+}
+
+function invalidateRuntimeConfigCache(): void {
+  cachedRuntimeConfigRow = null;
+}
+
+function toOptionalPositiveInt(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num <= 0) return null;
+  return num;
+}
+
+async function resolveRuntimeConfig(
+  db: D1Database,
+  env: Env,
+  now: number,
+  enableMemoryCache: boolean
+): Promise<AdminRuntimeConfigResponse> {
+  const dailyLlmCapDefault = parsePositiveInt(env.DAILY_LLM_CAP, 10000);
+  const ipRateLimitMaxDefault = parsePositiveInt(env.IP_RATE_LIMIT_MAX, 6);
+  const ipRateLimitWindowSec = parsePositiveInt(env.IP_RATE_LIMIT_WINDOW_SEC, 60);
+
+  let dailyLlmCapOverride: number | null = null;
+  let ipRateLimitMaxOverride: number | null = null;
+  let updatedAt = 0;
+
+  if (
+    enableMemoryCache &&
+    cachedRuntimeConfigRow &&
+    now - cachedRuntimeConfigRow.fetchedAt < MEMORY_CACHE_TTL_MS
+  ) {
+    dailyLlmCapOverride = cachedRuntimeConfigRow.dailyLlmCapOverride;
+    ipRateLimitMaxOverride = cachedRuntimeConfigRow.ipRateLimitMaxOverride;
+    updatedAt = cachedRuntimeConfigRow.updatedAt;
+  } else {
+    try {
+      const row = await db
+        .prepare(
+          "SELECT daily_llm_cap, ip_rate_limit_max, updated_at FROM runtime_config WHERE id = 1"
+        )
+        .first<{
+          daily_llm_cap: number | null;
+          ip_rate_limit_max: number | null;
+          updated_at: number;
+        }>();
+      if (row) {
+        dailyLlmCapOverride = toOptionalPositiveInt(row.daily_llm_cap);
+        ipRateLimitMaxOverride = toOptionalPositiveInt(row.ip_rate_limit_max);
+        updatedAt = Number(row.updated_at ?? 0);
+      }
+    } catch {
+      // Fallback gracefully when migration 0010 has not yet been applied
+    }
+    if (enableMemoryCache) {
+      cachedRuntimeConfigRow = {
+        dailyLlmCapOverride,
+        ipRateLimitMaxOverride,
+        updatedAt,
+        fetchedAt: now,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    dailyLlmCap: dailyLlmCapOverride ?? dailyLlmCapDefault,
+    dailyLlmCapOverride,
+    dailyLlmCapDefault,
+    ipRateLimitMax: ipRateLimitMaxOverride ?? ipRateLimitMaxDefault,
+    ipRateLimitMaxOverride,
+    ipRateLimitMaxDefault,
+    ipRateLimitWindowSec,
+    updatedAt,
+  };
+}
+
+async function upsertRuntimeConfig(
+  db: D1Database,
+  dailyLlmCap: number | null,
+  ipRateLimitMax: number | null,
+  now: number
+): Promise<void> {
+  const sql =
+    "INSERT INTO runtime_config (id, daily_llm_cap, ip_rate_limit_max, updated_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET daily_llm_cap = excluded.daily_llm_cap, ip_rate_limit_max = excluded.ip_rate_limit_max, updated_at = excluded.updated_at";
+  try {
+    await db.prepare(sql).bind(dailyLlmCap, ipRateLimitMax, now).run();
+  } catch {
+    await db
+      .prepare(
+        "CREATE TABLE IF NOT EXISTS runtime_config (id INTEGER PRIMARY KEY CHECK (id = 1), daily_llm_cap INTEGER, ip_rate_limit_max INTEGER, updated_at INTEGER NOT NULL DEFAULT 0)"
+      )
+      .run();
+    await db.prepare(sql).bind(dailyLlmCap, ipRateLimitMax, now).run();
+  }
+  invalidateRuntimeConfigCache();
 }
 
 interface RecipeRow {
@@ -543,10 +648,10 @@ async function handleStats(
 ): Promise<Response> {
   const now = deps.now();
   const day = getTodayKey(now);
-  const dailyCap = parsePositiveInt(env.DAILY_LLM_CAP, 6000);
 
-  const [counters, usageRow, starterFlavors] = await Promise.all([
+  const [counters, runtimeCfg, usageRow, starterFlavors] = await Promise.all([
     readGlobalCounters(env.DB, now, deps.enableMemoryCache),
+    resolveRuntimeConfig(env.DB, env, now, deps.enableMemoryCache),
     env.DB.prepare("SELECT llm_calls FROM daily_usage WHERE day = ?")
       .bind(day)
       .first<{ llm_calls: number }>(),
@@ -559,7 +664,7 @@ async function handleStats(
     totalPool: TONGYONG_TOTAL_COUNT,
     totalDiscovered: counters.totalDiscovered,
     totalRecipes: counters.totalRecipes,
-    dailyCapReached: Number(usageRow?.llm_calls ?? 0) >= dailyCap,
+    dailyCapReached: Number(usageRow?.llm_calls ?? 0) >= runtimeCfg.dailyLlmCap,
   };
   return jsonResponse(payload, 200, allowOrigin);
 }
@@ -898,17 +1003,23 @@ async function handleCraft(
   }
 
   // Cache miss path: enforce per-IP rate limit and global daily hard cap
+  const runtimeCfg = await resolveRuntimeConfig(env.DB, env, now, deps.enableMemoryCache);
   const clientIp = request.headers.get("CF-Connecting-IP") || "127.0.0.1";
   const ipHash = await hashIp(clientIp, env.SESSION_SECRET);
-  const ipMax = parsePositiveInt(env.IP_RATE_LIMIT_MAX, 20);
-  const ipWindowMs = parsePositiveInt(env.IP_RATE_LIMIT_WINDOW_SEC, 60) * 1000;
+  const ipMax = runtimeCfg.ipRateLimitMax;
+  const ipWindowMs = runtimeCfg.ipRateLimitWindowSec * 1000;
 
   const ipAllowed = await checkAndConsumeIpMissQuota(env.DB, ipHash, ipMax, ipWindowMs, now);
   if (!ipAllowed) {
-    return errorResponse("新配方探索过于频繁，请稍后再试。", "IP_RATE_LIMITED", 429, allowOrigin);
+    return errorResponse(
+      `新配方探索过于频繁（每分钟限 ${ipMax} 次），请稍后再试。`,
+      "IP_RATE_LIMITED",
+      429,
+      allowOrigin
+    );
   }
 
-  const dailyCap = parsePositiveInt(env.DAILY_LLM_CAP, 6000);
+  const dailyCap = runtimeCfg.dailyLlmCap;
   const day = getTodayKey(now);
   const withinDailyCap = await tryConsumeDailyLlmQuota(env.DB, day, dailyCap, now);
   if (!withinDailyCap) {
@@ -1742,10 +1853,10 @@ async function handleAdminMonitor(
   const now = deps.now();
   const todayKey = getTodayKey(now);
   const todayStartMs = getTodayStartMs(now);
-  const dailyLlmCap = parsePositiveInt(env.DAILY_LLM_CAP, 6000);
 
   const [
     rawCounters,
+    runtimeCfg,
     todayDiscRow,
     todayRecRow,
     todayUsageRow,
@@ -1754,6 +1865,7 @@ async function handleAdminMonitor(
     usageHistRes,
   ] = await Promise.all([
     readGlobalCounters(env.DB, now, deps.enableMemoryCache),
+    resolveRuntimeConfig(env.DB, env, now, deps.enableMemoryCache),
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM discovered_chars WHERE discovered_at >= ?")
       .bind(todayStartMs)
       .first<{ cnt: number }>(),
@@ -1833,7 +1945,8 @@ async function handleAdminMonitor(
     todayDiscovered: Number(todayDiscRow?.cnt ?? 0),
     todayRecipes: Number(todayRecRow?.cnt ?? 0),
     todayLlmCalls: Number(todayUsageRow?.llm_calls ?? 0),
-    dailyLlmCap,
+    dailyLlmCap: runtimeCfg.dailyLlmCap,
+    runtimeConfig: runtimeCfg,
     levelCounts: {
       l1: counters.l1Discovered,
       l2: counters.l2Discovered,
@@ -1967,6 +2080,75 @@ async function handleAdminReverseReroll(
   return jsonResponse(payload, 200, allowOrigin);
 }
 
+async function handleAdminConfig(
+  request: Request,
+  env: Env,
+  allowOrigin: string | null,
+  deps: Required<WorkerDeps>
+): Promise<Response> {
+  const authErr = await requireAdminAuth(request, env, allowOrigin);
+  if (authErr) return authErr;
+
+  let body: AdminRuntimeConfigUpdateRequest = {};
+  try {
+    const parsed = (await request.json()) as AdminRuntimeConfigUpdateRequest | null;
+    if (parsed && typeof parsed === "object") {
+      body = parsed;
+    }
+  } catch {
+    body = {};
+  }
+
+  const now = deps.now();
+  const hasDaily = Object.prototype.hasOwnProperty.call(body, "dailyLlmCap");
+  const hasIp = Object.prototype.hasOwnProperty.call(body, "ipRateLimitMax");
+
+  if (hasDaily || hasIp) {
+    const current = await resolveRuntimeConfig(env.DB, env, now, false);
+
+    let nextDaily = current.dailyLlmCapOverride;
+    if (hasDaily) {
+      if (body.dailyLlmCap === null) {
+        nextDaily = null;
+      } else {
+        const parsed = toOptionalPositiveInt(body.dailyLlmCap);
+        if (parsed === null || parsed > 1_000_000) {
+          return errorResponse(
+            "每日 AI 上限须为 1–1000000 的正整数（或 null 恢复默认）。",
+            "INVALID_REQUEST",
+            400,
+            allowOrigin
+          );
+        }
+        nextDaily = parsed;
+      }
+    }
+
+    let nextIp = current.ipRateLimitMaxOverride;
+    if (hasIp) {
+      if (body.ipRateLimitMax === null) {
+        nextIp = null;
+      } else {
+        const parsed = toOptionalPositiveInt(body.ipRateLimitMax);
+        if (parsed === null || parsed > 1000) {
+          return errorResponse(
+            "单 IP 每分钟上限须为 1–1000 的正整数（或 null 恢复默认）。",
+            "INVALID_REQUEST",
+            400,
+            allowOrigin
+          );
+        }
+        nextIp = parsed;
+      }
+    }
+
+    await upsertRuntimeConfig(env.DB, nextDaily, nextIp, now);
+  }
+
+  const fresh = await resolveRuntimeConfig(env.DB, env, now, false);
+  return jsonResponse(fresh, 200, allowOrigin);
+}
+
 export async function handleWorkerRequest(
   request: Request,
   env: Env,
@@ -2017,6 +2199,9 @@ export async function handleWorkerRequest(
     }
     if (request.method === "POST" && url.pathname === "/api/admin/monitor") {
       return await handleAdminMonitor(request, env, allowOrigin, deps);
+    }
+    if (request.method === "POST" && url.pathname === "/api/admin/config") {
+      return await handleAdminConfig(request, env, allowOrigin, deps);
     }
     if (request.method === "POST" && url.pathname === "/api/admin/char") {
       return await handleAdminChar(request, env, allowOrigin);
