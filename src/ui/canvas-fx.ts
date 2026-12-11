@@ -1,6 +1,6 @@
 import { getActiveTheme, type AppTheme } from "./theme.ts";
 
-export type RippleKind = "tap" | "new" | "origin";
+export type RippleKind = "tap" | "new" | "origin" | "milestone";
 
 interface ActiveRipple {
   x: number;
@@ -151,7 +151,14 @@ export class CanvasBackdropFx {
       y: cy,
       kind,
       startTime: performance.now(),
-      duration: kind === "origin" ? 3200 : kind === "new" ? 2400 : 1850,
+      duration:
+        kind === "milestone"
+          ? 3800
+          : kind === "origin"
+            ? 3200
+            : kind === "new"
+              ? 2400
+              : 1850,
       maxRadius,
     });
 
@@ -247,7 +254,8 @@ export class CanvasBackdropFx {
 
     // Prune completed ripples
     this.ripples = this.ripples.filter((r) => {
-      const tailDelay = r.kind === "origin" ? 560 : r.kind === "new" ? 260 : 0;
+      const tailDelay =
+        r.kind === "milestone" ? 820 : r.kind === "origin" ? 560 : r.kind === "new" ? 260 : 0;
       return now - r.startTime < r.duration + tailDelay;
     });
 
@@ -297,7 +305,11 @@ export class CanvasBackdropFx {
           const band = Math.abs(dist - c.radius);
           if (band < 46) {
             const boost = (1 - band / 46) * c.fade;
-            if (c.kind === "origin") {
+            if (c.kind === "milestone") {
+              rgb = dist >= c.radius ? cinnabarStr : goldStr;
+              alpha = Math.max(alpha, 0.24 + boost * 0.42);
+              radius = Math.max(radius, 1.2 + boost * 1.0);
+            } else if (c.kind === "origin") {
               rgb = goldStr;
               alpha = Math.max(alpha, 0.22 + boost * 0.36);
               radius = Math.max(radius, 1.15 + boost * 0.85);
@@ -323,18 +335,25 @@ export class CanvasBackdropFx {
     // 2. Full-canvas fine fading ripples (consistent 0.75-1.2px hairline all the way to edges)
     for (const r of this.ripples) {
       const rings =
-        r.kind === "origin"
+        r.kind === "milestone"
           ? [
-              { delay: 0, rgb: goldStr, baseAlpha: 0.38, width: 1.2 },
-              { delay: 260, rgb: cinnabarStr, baseAlpha: 0.22, width: 0.9 },
-              { delay: 560, rgb: goldStr, baseAlpha: 0.26, width: 0.8 },
+              { delay: 0, rgb: cinnabarStr, baseAlpha: 0.42, width: 1.3 },
+              { delay: 220, rgb: goldStr, baseAlpha: 0.38, width: 1.1 },
+              { delay: 500, rgb: jadeStr, baseAlpha: 0.26, width: 0.9 },
+              { delay: 820, rgb: cinnabarStr, baseAlpha: 0.24, width: 0.8 },
             ]
-          : r.kind === "new"
+          : r.kind === "origin"
             ? [
-                { delay: 0, rgb: jadeStr, baseAlpha: 0.3, width: 1.0 },
-                { delay: 240, rgb: inkDotStr, baseAlpha: 0.22, width: 0.8 },
+                { delay: 0, rgb: goldStr, baseAlpha: 0.38, width: 1.2 },
+                { delay: 260, rgb: cinnabarStr, baseAlpha: 0.22, width: 0.9 },
+                { delay: 560, rgb: goldStr, baseAlpha: 0.26, width: 0.8 },
               ]
-            : [{ delay: 0, rgb: tapInkStr, baseAlpha: 0.28, width: 0.9 }];
+            : r.kind === "new"
+              ? [
+                  { delay: 0, rgb: jadeStr, baseAlpha: 0.3, width: 1.0 },
+                  { delay: 240, rgb: inkDotStr, baseAlpha: 0.22, width: 0.8 },
+                ]
+              : [{ delay: 0, rgb: tapInkStr, baseAlpha: 0.28, width: 0.9 }];
 
       for (const ring of rings) {
         const elapsed = now - r.startTime - ring.delay;

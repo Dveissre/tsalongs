@@ -1,0 +1,911 @@
+/* ==================== Chronicle Modal (纪略) ==================== */
+.modal-card-chronicle {
+  --chronicle-secret-bg: #e2dcd0;
+  --chronicle-secret-border: #c5bdb0;
+  --chronicle-cell-locked-bg: #e7e1d6;
+  --chronicle-cell-missing-bg: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 3px,
+    rgba(118, 110, 99, 0.16) 3px,
+    rgba(118, 110, 99, 0.16) 5px
+  );
+  max-width: min(560px, 94vw);
+  padding: 18px 22px 18px;
+  transition: max-width 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.modal-card-chronicle.is-bowu-open {
+  max-width: min(920px, 95vw);
+}
+
+.modal-card-chronicle.is-bowu-open.is-periodic-open {
+  max-width: min(1160px, 96vw);
+}
+
+:root[data-theme="dark"] .modal-card-chronicle {
+  --chronicle-secret-bg: #12110f;
+  --chronicle-secret-border: #332e27;
+  --chronicle-cell-locked-bg: #171512;
+  --chronicle-cell-missing-bg: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 3px,
+    rgba(180, 170, 155, 0.14) 3px,
+    rgba(180, 170, 155, 0.14) 5px
+  );
+}
+
+:root[data-theme="high-contrast"] .modal-card-chronicle {
+  --chronicle-secret-bg: #1f1f1f;
+  --chronicle-secret-border: #000000;
+  --chronicle-cell-locked-bg: #d9d9d9;
+  --chronicle-cell-missing-bg: repeating-linear-gradient(
+    -45deg,
+    #ffffff,
+    #ffffff 3px,
+    rgba(0, 0, 0, 0.22) 3px,
+    rgba(0, 0, 0, 0.22) 5px
+  );
+}
+
+.chronicle-header-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.chronicle-header-bar {
+  display: inline-block;
+  width: 96px;
+  height: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--line-subtle);
+  overflow: hidden;
+  vertical-align: middle;
+}
+
+.chronicle-header-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent-jade);
+  transition: width 260ms ease;
+}
+
+/* Split Layout: single column by default, expands right pane for 博物 */
+.chronicle-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  margin-top: 14px;
+}
+
+.chronicle-layout.is-bowu-open {
+  grid-template-columns: 428px minmax(0, 1fr);
+  align-items: stretch;
+}
+
+.chronicle-layout.is-bowu-open.is-periodic-open {
+  grid-template-columns: 372px minmax(0, 1fr);
+}
+
+.chronicle-main-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.chronicle-layout.is-bowu-open .chronicle-main-col {
+  padding-right: 18px;
+}
+
+.chronicle-side-pane {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.chronicle-layout.is-bowu-open .chronicle-side-pane {
+  display: flex;
+  padding-left: 18px;
+  border-left: 1px solid var(--line-subtle);
+}
+
+/* 4-Row Horizontal Scroll Layout */
+.chronicle-rows {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line-subtle);
+  background: var(--tile-bg);
+}
+
+.chronicle-row {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  align-items: center;
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.chronicle-layout.is-bowu-open .chronicle-row {
+  grid-template-columns: 64px minmax(0, 1fr);
+}
+
+.chronicle-layout.is-periodic-open .chronicle-row {
+  grid-template-columns: 56px minmax(0, 1fr);
+}
+
+.chronicle-row:last-child {
+  border-bottom: none;
+}
+
+.chronicle-vol {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 12px 6px;
+  height: 100%;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--line-subtle);
+  text-align: center;
+}
+
+.chronicle-vol-title {
+  font-family: var(--font-serif);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--ink-primary);
+  padding-left: 0.14em;
+}
+
+.chronicle-layout.is-periodic-open .chronicle-vol-title {
+  font-size: 14px;
+  letter-spacing: 0.08em;
+  padding-left: 0.08em;
+}
+
+.chronicle-vol-count {
+  font-size: 11px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.chronicle-track-wrap {
+  padding: 10px 14px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.chronicle-layout.is-bowu-open .chronicle-track-wrap {
+  padding: 9px 10px;
+}
+
+.chronicle-layout.is-periodic-open .chronicle-track-wrap {
+  padding: 8px 8px;
+}
+
+.chronicle-track {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-width: max-content;
+  padding: 2px;
+}
+
+.chronicle-layout.is-bowu-open .chronicle-track {
+  gap: 8px;
+}
+
+.chronicle-layout.is-periodic-open .chronicle-track {
+  gap: 6px;
+}
+
+/* Seal Badges */
+.chronicle-badge {
+  position: relative;
+  width: 54px;
+  height: 54px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-paper);
+  color: var(--ink-primary);
+  cursor: pointer;
+  padding: 0;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.chronicle-layout.is-bowu-open .chronicle-badge {
+  width: 46px;
+  height: 46px;
+}
+
+.chronicle-layout.is-periodic-open .chronicle-badge {
+  width: 40px;
+  height: 40px;
+}
+
+.chronicle-badge:hover {
+  transform: translateY(-2px);
+  border-color: var(--ink-primary);
+}
+
+.chronicle-badge.is-active {
+  border-color: var(--ink-primary);
+  box-shadow: 0 0 0 1px var(--ink-primary);
+}
+
+.chronicle-badge.is-expanded {
+  border-color: var(--accent-jade);
+  box-shadow: 0 0 0 1px var(--accent-jade);
+}
+
+.chronicle-badge-glyph {
+  font-family: var(--font-serif);
+  font-size: 25px;
+  line-height: 1;
+  font-weight: 700;
+}
+
+.chronicle-layout.is-bowu-open .chronicle-badge-glyph {
+  font-size: 21px;
+}
+
+.chronicle-layout.is-periodic-open .chronicle-badge-glyph {
+  font-size: 19px;
+}
+
+/* Unlit normal (faint glyph) */
+.chronicle-badge.is-locked .chronicle-badge-glyph {
+  opacity: 0.26;
+  font-weight: 500;
+}
+
+/* Unlit secret (blank greyed/darkened stone seal) */
+.chronicle-badge.is-secret-locked {
+  background: var(--chronicle-secret-bg);
+  border-color: var(--chronicle-secret-border);
+  box-shadow: inset 0 0 0 3px var(--tile-bg), inset 0 0 0 4px var(--chronicle-secret-border);
+}
+
+/* Lit states */
+.chronicle-badge.is-unlocked {
+  background: var(--gold-paper);
+  border-color: var(--gold-line);
+  box-shadow: inset 0 0 0 3px var(--bg-paper), inset 0 0 0 4px var(--gold-line);
+}
+
+.chronicle-badge.is-unlocked.is-vol-bowu {
+  border-color: var(--accent-jade);
+  box-shadow: inset 0 0 0 3px var(--bg-paper), inset 0 0 0 4px var(--accent-jade);
+}
+
+.chronicle-badge.is-unlocked.is-vol-yiwen {
+  border-color: var(--accent-cinnabar);
+  box-shadow: inset 0 0 0 3px var(--bg-paper), inset 0 0 0 4px var(--accent-cinnabar);
+}
+
+.chronicle-badge.is-unlocked.is-vol-yiwen .chronicle-badge-glyph {
+  color: var(--accent-cinnabar);
+}
+
+.chronicle-badge.is-unlocked.is-active {
+  box-shadow:
+    inset 0 0 0 3px var(--bg-paper),
+    inset 0 0 0 4px var(--ink-primary),
+    0 0 0 1px var(--ink-primary);
+}
+
+.chronicle-badge.is-unlocked.is-expanded {
+  box-shadow:
+    inset 0 0 0 3px var(--bg-paper),
+    inset 0 0 0 4px var(--accent-jade),
+    0 0 0 1px var(--accent-jade);
+}
+
+/* Unread dot on newly achieved badge */
+.chronicle-badge-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  background: var(--accent-cinnabar);
+}
+
+/* Subtle bottom progress hairline inside partially progressed locked badges */
+.chronicle-badge-bar {
+  display: block;
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: 4px;
+  height: 2.5px;
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+
+.chronicle-badge-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent-jade);
+}
+
+/* ==================== Bottom Fixed Inspector Strip ==================== */
+.chronicle-inspector {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 12px;
+  border: 1px solid var(--line-subtle);
+  background: var(--tile-bg);
+  min-height: 68px;
+}
+
+.chronicle-inspector-left {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  flex: 1;
+}
+
+.chronicle-preview-seal {
+  width: 42px;
+  height: 42px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-paper);
+  font-family: var(--font-serif);
+  font-size: 21px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.chronicle-preview-seal.is-locked {
+  color: var(--ink-muted);
+}
+
+.chronicle-preview-seal.is-locked span {
+  opacity: 0.3;
+}
+
+.chronicle-preview-seal.is-secret-locked {
+  background: var(--chronicle-secret-bg);
+  border-color: var(--chronicle-secret-border);
+}
+
+.chronicle-preview-seal.is-unlocked {
+  background: var(--gold-paper);
+  border-color: var(--gold-line);
+}
+
+.chronicle-preview-seal.is-unlocked.is-vol-bowu {
+  border-color: var(--accent-jade);
+}
+
+.chronicle-preview-seal.is-unlocked.is-vol-yiwen {
+  border-color: var(--accent-cinnabar);
+  color: var(--accent-cinnabar);
+}
+
+.chronicle-inspector-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.chronicle-inspector-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chronicle-inspector-vol {
+  font-size: 11px;
+  padding: 1px 5px;
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-panel);
+  color: var(--ink-secondary);
+}
+
+.chronicle-inspector-title {
+  font-family: var(--font-serif);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--ink-primary);
+}
+
+.chronicle-inspector-status {
+  font-size: 11px;
+  padding: 1px 5px;
+  border: 1px solid var(--line-subtle);
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.chronicle-inspector-status.is-done {
+  border-color: var(--accent-jade);
+  background: var(--jade-bg);
+  color: var(--accent-jade);
+  font-weight: 600;
+}
+
+.chronicle-inspector-desc {
+  font-size: 13px;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
+.chronicle-inspector-desc.is-secret-quote {
+  font-family: var(--font-serif);
+  letter-spacing: 0.06em;
+  color: var(--ink-primary);
+}
+
+.chronicle-inspector-time {
+  font-size: 11px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.chronicle-inspector-action {
+  flex-shrink: 0;
+}
+
+/* ==================== Right-Side Bowu Detail Pane ==================== */
+.chronicle-drawer {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+  min-width: 0;
+  height: 100%;
+}
+
+.bowu-visual-wrap {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 280px;
+  padding: 4px 0;
+  overflow-x: auto;
+}
+
+.bowu-stage {
+  position: relative;
+  flex-shrink: 0;
+  margin: 0 auto;
+}
+
+.bowu-stage-seasons {
+  width: 260px;
+  height: 260px;
+}
+
+.bowu-stage-colors {
+  width: 360px;
+  height: 218px;
+}
+
+.bowu-stage-numbers {
+  width: 336px;
+  height: 280px;
+}
+
+.bowu-stage-ganzhi {
+  width: 356px;
+  height: 356px;
+}
+
+.bowu-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.bowu-line {
+  fill: none;
+  stroke: var(--line-subtle);
+  stroke-width: 1.1;
+}
+
+.bowu-line.is-dashed {
+  stroke-dasharray: 3 4;
+}
+
+.bowu-line.is-faint {
+  opacity: 0.62;
+  stroke-width: 0.9;
+}
+
+.bowu-accent-mark {
+  fill: var(--line-subtle);
+  stroke: none;
+}
+
+.bowu-quad-line {
+  fill: none;
+  stroke-width: 2;
+  opacity: 0.55;
+}
+
+.bowu-quad-line.is-east {
+  stroke: var(--accent-jade);
+}
+
+.bowu-quad-line.is-north {
+  stroke: var(--ink-muted);
+}
+
+.bowu-quad-line.is-west {
+  stroke: var(--gold-line);
+}
+
+.bowu-quad-line.is-south {
+  stroke: var(--accent-cinnabar);
+}
+
+.bowu-cell {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line-subtle);
+  background: var(--chronicle-cell-locked-bg);
+  font-family: var(--font-serif);
+  font-size: 18px;
+  color: var(--ink-primary);
+  padding: 0;
+  user-select: none;
+}
+
+.bowu-abs-cell {
+  position: absolute;
+  transform: translate(-50%, -50%);
+}
+
+.bowu-abs-cell.is-season-cell {
+  width: 48px;
+  height: 48px;
+  font-size: 22px;
+}
+
+.bowu-abs-cell.is-color-cell,
+.bowu-abs-cell.is-num-cell {
+  width: 42px;
+  height: 42px;
+  font-size: 20px;
+}
+
+.bowu-abs-cell.is-ganzhi-outer {
+  width: 36px;
+  height: 36px;
+  font-size: 17px;
+}
+
+.bowu-abs-cell.is-ganzhi-inner {
+  width: 34px;
+  height: 34px;
+  font-size: 16px;
+}
+
+/* 28 Lunar Mansions 9x9 Celestial Frame */
+.bowu-mansions-grid {
+  display: grid;
+  grid-template-columns: repeat(9, 1fr);
+  grid-template-rows: repeat(9, 1fr);
+  gap: 4px;
+  width: 356px;
+  height: 356px;
+  flex-shrink: 0;
+  margin: 0 auto;
+}
+
+.bowu-mansion-cell {
+  width: 100%;
+  height: 100%;
+  font-size: 17px;
+}
+
+.bowu-mansions-center {
+  grid-row: 2 / span 7;
+  grid-column: 2 / span 7;
+  position: relative;
+}
+
+.bowu-cell.is-unlocked {
+  background: var(--tile-bg);
+  border-color: var(--ink-primary);
+  cursor: pointer;
+}
+
+.bowu-cell.is-unlocked:hover {
+  border-color: var(--accent-cinnabar);
+  color: var(--accent-cinnabar);
+}
+
+.bowu-cell-ribbon {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+}
+
+/* Mini 18-Column True-Square Periodic Table (Zero Scrollbar on Desktop) */
+.periodic-scroll {
+  overflow-x: visible;
+}
+
+.periodic-grid {
+  display: grid;
+  grid-template-columns: repeat(18, minmax(0, 1fr));
+  gap: 3px;
+  width: 100%;
+}
+
+.periodic-spacer {
+  grid-row: 8;
+  grid-column: 1 / -1;
+  height: 8px;
+}
+
+.periodic-cell {
+  position: relative;
+  aspect-ratio: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line-subtle);
+  background: var(--chronicle-cell-locked-bg);
+  font-family: var(--font-serif);
+  font-size: clamp(12px, 1.25vw, 16px);
+  font-weight: 600;
+  color: var(--ink-primary);
+  padding: 0;
+  user-select: none;
+}
+
+.periodic-cell.is-unlocked {
+  background: var(--tile-bg);
+  border-color: var(--ink-primary);
+  cursor: pointer;
+}
+
+.periodic-cell.is-unlocked:hover {
+  border-color: var(--accent-cinnabar);
+  color: var(--accent-cinnabar);
+}
+
+.periodic-cell.is-missing {
+  background: var(--chronicle-cell-missing-bg);
+  border-style: dashed;
+  color: var(--ink-muted);
+  cursor: default;
+}
+
+.periodic-num {
+  position: absolute;
+  top: 1px;
+  left: 2px;
+  font-family: var(--font-sans);
+  font-size: 7.5px;
+  line-height: 1;
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.periodic-glyph {
+  margin-top: 5px;
+  line-height: 1;
+}
+
+.periodic-missing-mark {
+  margin-top: 5px;
+  font-size: 10px;
+  opacity: 0.65;
+}
+
+.periodic-series-marker {
+  aspect-ratio: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 8px;
+  color: var(--ink-muted);
+  border: 1px dashed var(--line-subtle);
+  background: var(--bg-panel);
+  font-variant-numeric: tabular-nums;
+}
+
+.periodic-series-label {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 6px;
+  font-size: 11px;
+  color: var(--ink-muted);
+  letter-spacing: 0.08em;
+}
+
+.bowu-note {
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.5;
+}
+
+@media (max-width: 980px) {
+  .modal-card-chronicle.is-bowu-open,
+  .modal-card-chronicle.is-bowu-open.is-periodic-open {
+    max-width: min(680px, 95vw);
+  }
+  .chronicle-layout.is-bowu-open,
+  .chronicle-layout.is-bowu-open.is-periodic-open {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .chronicle-layout.is-bowu-open .chronicle-main-col {
+    padding-right: 0;
+  }
+  .chronicle-layout.is-bowu-open .chronicle-side-pane {
+    padding-left: 0;
+    padding-top: 14px;
+    border-left: none;
+    border-top: 1px solid var(--line-subtle);
+  }
+  .periodic-scroll {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 4px;
+  }
+  .periodic-grid {
+    min-width: 560px;
+  }
+}
+
+@media (max-width: 640px) {
+  .modal-card-chronicle,
+  .modal-card-chronicle.is-bowu-open,
+  .modal-card-chronicle.is-bowu-open.is-periodic-open {
+    max-width: calc(100vw - 16px);
+    max-height: 92dvh;
+    padding: 12px 14px 14px;
+  }
+  .chronicle-layout {
+    margin-top: 10px;
+  }
+  .chronicle-main-col {
+    gap: 10px;
+  }
+  .chronicle-row,
+  .chronicle-layout.is-bowu-open .chronicle-row,
+  .chronicle-layout.is-periodic-open .chronicle-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .chronicle-vol {
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    padding: 5px 10px;
+    height: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--line-subtle);
+    text-align: left;
+  }
+  .chronicle-vol-title,
+  .chronicle-layout.is-periodic-open .chronicle-vol-title {
+    font-size: 13px;
+    letter-spacing: 0.14em;
+    padding-left: 0;
+  }
+  .chronicle-vol-count {
+    font-size: 11px;
+  }
+  .chronicle-track-wrap,
+  .chronicle-layout.is-bowu-open .chronicle-track-wrap,
+  .chronicle-layout.is-periodic-open .chronicle-track-wrap {
+    padding: 8px;
+    overflow-x: visible;
+  }
+  .chronicle-track,
+  .chronicle-layout.is-bowu-open .chronicle-track,
+  .chronicle-layout.is-periodic-open .chronicle-track {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 7px;
+    width: 100%;
+    min-width: 0;
+    padding: 0;
+  }
+  .chronicle-badge,
+  .chronicle-layout.is-bowu-open .chronicle-badge,
+  .chronicle-layout.is-periodic-open .chronicle-badge {
+    width: 100%;
+    height: auto;
+    aspect-ratio: 1;
+  }
+  .chronicle-badge-glyph,
+  .chronicle-layout.is-bowu-open .chronicle-badge-glyph,
+  .chronicle-layout.is-periodic-open .chronicle-badge-glyph {
+    font-size: clamp(18px, 5.2vw, 23px);
+  }
+  .chronicle-badge.is-unlocked,
+  .chronicle-badge.is-secret-locked {
+    box-shadow: inset 0 0 0 2px var(--bg-paper), inset 0 0 0 3px var(--gold-line);
+  }
+  .chronicle-badge.is-secret-locked {
+    box-shadow: inset 0 0 0 2px var(--tile-bg), inset 0 0 0 3px var(--chronicle-secret-border);
+  }
+  .chronicle-badge.is-unlocked.is-vol-bowu {
+    box-shadow: inset 0 0 0 2px var(--bg-paper), inset 0 0 0 3px var(--accent-jade);
+  }
+  .chronicle-badge.is-unlocked.is-vol-yiwen {
+    box-shadow: inset 0 0 0 2px var(--bg-paper), inset 0 0 0 3px var(--accent-cinnabar);
+  }
+  .chronicle-inspector {
+    padding: 9px 10px;
+    min-height: 58px;
+    gap: 8px;
+  }
+  .chronicle-preview-seal {
+    width: 36px;
+    height: 36px;
+    font-size: 18px;
+  }
+  .chronicle-inspector-title {
+    font-size: 14px;
+  }
+  .chronicle-inspector-desc {
+    font-size: 12px;
+  }
+  .bowu-visual-wrap {
+    min-height: 200px;
+  }
+  .bowu-mansions-grid {
+    width: min(356px, 100%);
+    height: auto;
+    aspect-ratio: 1;
+    gap: 3px;
+  }
+  .bowu-mansion-cell {
+    font-size: clamp(13px, 3.8vw, 17px);
+  }
+}
+
+@media (max-width: 460px) {
+  .bowu-stage-colors,
+  .bowu-stage-numbers,
+  .bowu-stage-ganzhi {
+    zoom: 0.84;
+  }
+}
+
+@media (max-width: 380px) {
+  .bowu-stage-colors,
+  .bowu-stage-numbers,
+  .bowu-stage-ganzhi {
+    zoom: 0.76;
+  }
+}

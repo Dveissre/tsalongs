@@ -40,6 +40,9 @@ export interface LocalSaveState {
   failedPairs: string[];
   flavors: Record<string, string>;
   recipes: Record<string, LocalRecipeRecord>;
+  milestones: Record<string, number>;
+  unreadMilestones: string[];
+  milestonesInitialized: boolean;
   updatedAt: number;
 }
 
@@ -52,6 +55,9 @@ export function createInitialSaveState(now = Date.now()): LocalSaveState {
     failedPairs: [],
     flavors: { ...STARTER_FLAVORS },
     recipes: {},
+    milestones: {},
+    unreadMilestones: [],
+    milestonesInitialized: true,
     updatedAt: now,
   };
 }
@@ -104,6 +110,7 @@ export function recordDiscovery(
   };
 
   return {
+    ...state,
     version: SAVE_SCHEMA_VERSION,
     discovered,
     firstDiscoveries,
@@ -140,6 +147,18 @@ export function markCharRead(
   return {
     ...state,
     unreadChars: state.unreadChars.filter((c) => c !== char),
+    updatedAt: now,
+  };
+}
+
+export function markAllMilestonesRead(
+  state: LocalSaveState,
+  now = Date.now()
+): LocalSaveState {
+  if (state.unreadMilestones.length === 0) return state;
+  return {
+    ...state,
+    unreadMilestones: [],
     updatedAt: now,
   };
 }
@@ -279,6 +298,26 @@ export function parseSaveJson(raw: string): LocalSaveState | null {
       }
     }
 
+    const milestones: Record<string, number> = {};
+    if (parsed.milestones && typeof parsed.milestones === "object") {
+      for (const [id, ts] of Object.entries(parsed.milestones)) {
+        if (typeof id === "string" && id.trim() && typeof ts === "number" && Number.isFinite(ts)) {
+          milestones[id.trim()] = ts;
+        }
+      }
+    }
+
+    const unreadMilestonesSet = new Set<string>();
+    if (Array.isArray(parsed.unreadMilestones)) {
+      for (const item of parsed.unreadMilestones) {
+        if (typeof item === "string" && typeof milestones[item] === "number") {
+          unreadMilestonesSet.add(item);
+        }
+      }
+    }
+
+    const milestonesInitialized = parsed.milestonesInitialized === true;
+
     return {
       version: SAVE_SCHEMA_VERSION,
       discovered: Array.from(discoveredSet),
@@ -287,6 +326,9 @@ export function parseSaveJson(raw: string): LocalSaveState | null {
       failedPairs: Array.from(failedSet),
       flavors,
       recipes,
+      milestones,
+      unreadMilestones: Array.from(unreadMilestonesSet),
+      milestonesInitialized,
       updatedAt:
         typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt)
           ? parsed.updatedAt

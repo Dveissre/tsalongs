@@ -11,6 +11,11 @@ import { TurnstileTokenProvider } from "./api/turnstile.ts";
 import { API_BASE_URL, TURNSTILE_SITE_KEY } from "./config.ts";
 import { loadPinyinDict, matchesCharQuery, type PinyinDict } from "./data/pinyin.ts";
 import {
+  CHRONICLE_VOLUME_BY_ID,
+  syncMilestones,
+  type ChronicleMilestoneDef,
+} from "./state/chronicle.ts";
+import {
   CHAR_SORT_OPTIONS,
   isCharSortMode,
   sortDiscoveredChars,
@@ -22,6 +27,7 @@ import {
   getRecipesForChar,
   hasExploredPair,
   loadLocalSave,
+  markAllMilestonesRead,
   markCharRead,
   mergeSyncedFlavors,
   parseSaveJson,
@@ -31,6 +37,7 @@ import {
   type LocalSaveState,
 } from "./state/storage.ts";
 import { CanvasBackdropFx, type RippleKind } from "./ui/canvas-fx.ts";
+import { renderChronicleModal } from "./ui/chronicle-modal.ts";
 import {
   computePlayerLineage,
   loadSavedTreeBoardHeight,
@@ -99,6 +106,10 @@ const savedSortRaw = localStorage.getItem(SORT_MODE_STORAGE_KEY) ?? "latest";
 let sortMode: CharSortMode = isCharSortMode(savedSortRaw) ? savedSortRaw : "latest";
 let searchQuery = "";
 let toastTimer: number | null = null;
+let milestoneQueue: ChronicleMilestoneDef[] = [];
+let milestoneBannerActive = false;
+let milestoneBannerTimer: number | null = null;
+let milestoneCurrentId: string | null = null;
 let adminVisible =
   window.location.hostname === "127.0.0.1" ||
   window.location.hostname === "localhost" ||
@@ -158,6 +169,111 @@ function showToast(
   toastTimer = window.setTimeout(() => {
     el.classList.remove("is-visible");
   }, 3600);
+}
+
+function updateChronicleButtonDot(): void {
+  const btn = document.querySelector<HTMLButtonElement>("#chronicle-btn");
+  btn?.classList.toggle("is-unread", save.unreadMilestones.length > 0);
+}
+
+function clearMilestoneBannerQueue(): void {
+  milestoneQueue = [];
+  milestoneBannerActive = false;
+  milestoneCurrentId = null;
+  if (milestoneBannerTimer !== null) {
+    window.clearTimeout(milestoneBannerTimer);
+    milestoneBannerTimer = null;
+  }
+  const el = document.querySelector<HTMLDivElement>("#milestone-banner");
+  if (el) el.className = "milestone-banner";
+}
+
+function pumpMilestoneBannerQueue(): void {
+  if (milestoneBannerActive) return;
+  const next = milestoneQueue.shift();
+  if (!next) return;
+  const el = document.querySelector<HTMLDivElement>("#milestone-banner");
+  if (!el) return;
+
+  milestoneBannerActive = true;
+  milestoneCurrentId = next.id;
+  const volTitle = CHRONICLE_VOLUME_BY_ID.get(next.volume)?.title ?? "";
+  el.className = `milestone-banner is-vol-${next.volume}`;
+  el.innerHTML = `
+    <div class="milestone-banner-seal">${escapeHtml(next.glyph)}</div>
+    <div class="milestone-banner-text">
+      <div class="milestone-banner-kicker">纪略达成 · ${escapeHtml(volTitle)}</div>
+      <div class="milestone-banner-title">${escapeHtml(next.title)}</div>
+      <div class="milestone-banner-desc">${escapeHtml(next.description)}</div>
+    </div>
+  `;
+  void el.offsetWidth;
+  el.classList.add("is-visible");
+
+  milestoneBannerTimer = window.setTimeout(() => {
+    el.classList.remove("is-visible");
+    milestoneBannerTimer = window.setTimeout(() => {
+      milestoneBannerActive = false;
+      milestoneCurrentId = null;
+      milestoneBannerTimer = null;
+      pumpMilestoneBannerQueue();
+    }, 340);
+  }, 3200);
+}
+
+function enqueueMilestoneBanners(items: ChronicleMilestoneDef[]): void {
+  if (items.length === 0) return;
+  milestoneQueue.push(...items);
+  pumpMilestoneBannerQueue();
+}
+
+function checkAndHandleMilestones(options: {
+  silent: boolean;
+  ripplePos?: { x: number; y: number };
+}): boolean {
+  const synced = syncMilestones(save);
+  if (synced.changed) {
+    save = synced.state;
+    persistLocalSave(save);
+  }
+  updateChronicleButtonDot();
+
+  if (!options.silent && synced.newlyUnlocked.length > 0) {
+    enqueueMilestoneBanners(synced.newlyUnlocked);
+    if (options.ripplePos) {
+      spawnCraftRipple(options.ripplePos.x, options.ripplePos.y, "milestone");
+    }
+    return true;
+  }
+  return false;
+}
+
+function openChronicleModal(focusId?: string): void {
+  const modal = document.querySelector<HTMLDivElement>("#chronicle-modal");
+  const headerMeta = document.querySelector<HTMLDivElement>("#chronicle-header-meta");
+  const body = document.querySelector<HTMLDivElement>("#chronicle-body");
+  if (!modal || !headerMeta || !body) return;
+
+  // Render first with current unread badges visible, then clear unread state
+  const snapshotForRender = save;
+  if (save.unreadMilestones.length > 0) {
+    save = markAllMilestonesRead(save);
+    persistLocalSave(save);
+    updateChronicleButtonDot();
+  }
+
+  renderChronicleModal(headerMeta, body, {
+    save: snapshotForRender,
+    initialFocusId: focusId,
+    onOpenChar: (ch) => {
+      if (save.discovered.includes(ch)) {
+        modal.classList.remove("is-open");
+        openCharDetail(ch);
+      }
+    },
+  });
+
+  modal.classList.add("is-open");
 }
 
 function formatHeaderStatsText(): string {
@@ -392,10 +508,14 @@ async function executeCraft(
     if (!res.result) {
       save = recordFailedPair(save, charA, charB);
       persistLocalSave(save);
+      let failCenter: { x: number; y: number } | undefined = spawnPos;
       if (sourceTileIds) {
         const [idA, idB] = sourceTileIds;
         const tA = canvasTiles.find((item) => item.id === idA);
         const tB = canvasTiles.find((item) => item.id === idB);
+        if (tA && tB && !failCenter) {
+          failCenter = { x: (tA.x + tB.x) / 2, y: (tA.y + tB.y) / 2 };
+        }
         if (tA) {
           tA.merging = false;
           const p = clampToCanvas(tA.x - 26, tA.y);
@@ -410,6 +530,7 @@ async function executeCraft(
         }
         renderCanvas(undefined, [idA, idB]);
       }
+      checkAndHandleMilestones({ silent: false, ripplePos: failCenter });
       showToast(`${charA} + ${charB} → ✕`, "请尝试其他汉字组合");
       updateHeaderStats();
       return;
@@ -432,10 +553,16 @@ async function executeCraft(
       );
     }
     const spawned = spawnCanvasTile(res.result, spawnPos?.x, spawnPos?.y, true, wasNewLocal);
-    if (res.isFirstDiscovery) {
-      spawnCraftRipple(spawned.x, spawned.y, "origin");
-    } else if (wasNewLocal) {
-      spawnCraftRipple(spawned.x, spawned.y, "new");
+    const triggeredMilestone = checkAndHandleMilestones({
+      silent: false,
+      ripplePos: { x: spawned.x, y: spawned.y },
+    });
+    if (!triggeredMilestone) {
+      if (res.isFirstDiscovery) {
+        spawnCraftRipple(spawned.x, spawned.y, "origin");
+      } else if (wasNewLocal) {
+        spawnCraftRipple(spawned.x, spawned.y, "new");
+      }
     }
     renderSidebar();
     updateHeaderStats();
@@ -461,7 +588,10 @@ async function executeCraft(
         if (globalStats) globalStats = { ...globalStats, dailyCapReached: true };
         updateHeaderStats();
       }
-      showToast("合成未成功", err.message);
+      const craftErrMsg = /insufficient\s*balance/i.test(err.message)
+        ? "造字炉火将熄，请通知作者拨炭添薪。"
+        : err.message;
+      showToast("合成未成功", craftErrMsg);
     } else {
       connectionState = "offline";
       updateHeaderStats();
@@ -1165,6 +1295,7 @@ function mountApp(): void {
             <span id="stats-roller" class="stats-roller"><span class="stats-item">世界 连线中…</span></span>
           </button>
           <button id="admin-btn" class="top-btn" type="button" style="${adminVisible ? "" : "display:none"}">后台</button>
+          <button id="chronicle-btn" class="top-btn top-btn-chronicle" type="button">纪略</button>
           <button id="clear-canvas-btn" class="top-btn" type="button">清案</button>
           <button id="save-btn" class="top-btn" type="button">存档</button>
         </div>
@@ -1210,6 +1341,21 @@ function mountApp(): void {
 
     <div id="turnstile-host" class="turnstile-host" aria-label="人机验证"></div>
 
+    <div id="milestone-banner" class="milestone-banner" role="status" aria-live="polite"></div>
+
+    <div id="chronicle-modal" class="modal-backdrop" role="dialog" aria-modal="true">
+      <div class="modal-card modal-card-chronicle">
+        <div class="modal-header">
+          <div class="modal-header-left">
+            <span class="modal-title">纪略</span>
+            <div id="chronicle-header-meta" class="chronicle-header-meta"></div>
+          </div>
+          <button class="modal-close" data-close-modal="chronicle-modal" type="button">×</button>
+        </div>
+        <div id="chronicle-body"></div>
+      </div>
+    </div>
+
     <div id="detail-modal" class="modal-backdrop" role="dialog" aria-modal="true">
       <div class="modal-card modal-card-detail">
         <div class="modal-header">
@@ -1247,6 +1393,10 @@ function mountApp(): void {
     backdropFx = new CanvasBackdropFx(canvasPaneEl, canvasFxEl);
     backdropFx.start();
   }
+  // Retroactively sync milestones silently on startup so existing demo players get
+  // only the header unread red dot without a burst of achievement popups.
+  checkAndHandleMilestones({ silent: true });
+
   updateHeaderStats();
   renderSidebar();
   renderCanvas();
@@ -1267,6 +1417,15 @@ function mountApp(): void {
 
   document.querySelector<HTMLButtonElement>("#admin-btn")?.addEventListener("click", () => {
     openAdminPage();
+  });
+
+  document.querySelector<HTMLButtonElement>("#chronicle-btn")?.addEventListener("click", () => {
+    openChronicleModal();
+  });
+
+  document.querySelector<HTMLDivElement>("#milestone-banner")?.addEventListener("click", () => {
+    const focus = milestoneCurrentId ?? undefined;
+    openChronicleModal(focus);
   });
 
   const brandEl = document.querySelector<HTMLDivElement>("#brand-trigger");
@@ -1314,6 +1473,11 @@ function mountApp(): void {
         resetDetailModalState();
         detailModal.classList.remove("is-open");
       }
+      return;
+    }
+    if (e.key === "Escape") {
+      document.querySelector("#chronicle-modal")?.classList.remove("is-open");
+      document.querySelector("#save-modal")?.classList.remove("is-open");
     }
   });
 
@@ -1459,6 +1623,8 @@ function mountApp(): void {
       const id = btn.dataset.closeModal;
       if (id === "detail-modal") {
         resetDetailModalState();
+      } else if (id === "chronicle-modal") {
+        document.querySelector(".modal-card-chronicle")?.classList.remove("is-bowu-open", "is-periodic-open");
       }
       if (id) document.querySelector(`#${id}`)?.classList.remove("is-open");
     });
@@ -1469,6 +1635,8 @@ function mountApp(): void {
       if (e.target === backdrop) {
         if (backdrop.id === "detail-modal") {
           resetDetailModalState();
+        } else if (backdrop.id === "chronicle-modal") {
+          backdrop.querySelector(".modal-card-chronicle")?.classList.remove("is-bowu-open", "is-periodic-open");
         }
         backdrop.classList.remove("is-open");
       }
@@ -1496,6 +1664,7 @@ function mountApp(): void {
       return;
     }
     save = parsed;
+    checkAndHandleMilestones({ silent: true });
     persistLocalSave(save);
     renderSidebar();
     renderCanvas();
@@ -1509,6 +1678,8 @@ function mountApp(): void {
     if (!window.confirm("确认清空本地进度并回到五行初始状态？")) return;
     save = createInitialSaveState();
     persistLocalSave(save);
+    clearMilestoneBannerQueue();
+    updateChronicleButtonDot();
     canvasTiles = [];
     topZ = 10;
     renderSidebar();

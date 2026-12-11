@@ -674,7 +674,10 @@ async function handleCraft(
 
   if (!llm.ok) {
     // Never cache transient upstream failures
-    return errorResponse(llm.detail, "UPSTREAM_ERROR", llm.status, allowOrigin);
+    const detail = /insufficient\s*balance/i.test(llm.detail)
+      ? "造字炉火将熄，请通知作者拨炭添薪。"
+      : llm.detail;
+    return errorResponse(detail, "UPSTREAM_ERROR", llm.status, allowOrigin);
   }
 
   return commitAndRespond(llm.synthesis.result, llm.synthesis.reason, model);
