@@ -9,6 +9,7 @@ import type {
   AdminOverrideResponse,
   AdminRerollResponse,
   AdminReverseRerollResponse,
+  AdminRuntimeConfigResponse,
   AdminVerifyResponse,
   CraftResponse,
   FlavorsResponse,
@@ -58,6 +59,11 @@ function createMockD1() {
     }
   >();
   const presetFlavors = new Map<string, { char: string; flavor: string; updated_at: number }>();
+  let runtimeConfigRow: {
+    daily_llm_cap: number | null;
+    ip_rate_limit_max: number | null;
+    updated_at: number;
+  } | null = null;
   let globalCounters: {
     total_discovered: number;
     total_recipes: number;
@@ -107,6 +113,9 @@ function createMockD1() {
           return stmt;
         },
         async first<T>() {
+          if (sql.includes("FROM runtime_config WHERE id = 1")) {
+            return (runtimeConfigRow ? { ...runtimeConfigRow } : null) as T;
+          }
           if (sql.includes("FROM global_counters WHERE id = 1")) {
             if (!globalCounters) {
               throw new Error("no such table: global_counters");
@@ -322,6 +331,18 @@ function createMockD1() {
           if (sql.startsWith("DELETE FROM preset_recipes WHERE pair_key = ?")) {
             const deleted = presetRecipes.delete(String(bound[0]));
             return { meta: { changes: deleted ? 1 : 0 } };
+          }
+          if (sql.startsWith("CREATE TABLE IF NOT EXISTS runtime_config")) {
+            return { meta: { changes: 0 } };
+          }
+          if (sql.startsWith("INSERT INTO runtime_config")) {
+            const [daily_llm_cap, ip_rate_limit_max, updated_at] = bound as [
+              number | null,
+              number | null,
+              number,
+            ];
+            runtimeConfigRow = { daily_llm_cap, ip_rate_limit_max, updated_at };
+            return { meta: { changes: 1 } };
           }
           if (sql.startsWith("CREATE TABLE IF NOT EXISTS preset_flavors")) {
             return { meta: { changes: 0 } };
@@ -1629,5 +1650,144 @@ describe("Worker API integration", () => {
     const body = (await res.json()) as { error: string; code: string };
     expect(body.code).toBe("UPSTREAM_ERROR");
     expect(body.error).toContain("额度");
+  });
+
+  it("supports dynamic runtime config overrides via /api/admin/config and enforces updated per-IP limit immediately", async () => {
+    resetWorkerRuntimeCache();
+    const db = createMockD1();
+    db.enableCounters();
+    const env = makeEnv(db, {
+      ADMIN_SECRET: "adm-cfg",
+      DAILY_LLM_CAP: "10000",
+      IP_RATE_LIMIT_MAX: "6",
+      IP_RATE_LIMIT_WINDOW_SEC: "60",
+    });
+    const now = Date.UTC(2026, 11, 11, 6, 0, 0);
+
+    // 1. Default read matches wrangler env
+    const getRes = await handleWorkerRequest(
+      new Request("https://api.example.com/api/admin/config", {
+        method: "POST",
+        headers: {
+          Origin: "https://dveissre.github.io",
+          "Content-Type": "application/json",
+          "X-Admin-Key": "adm-cfg",
+        },
+        body: JSON.stringify({}),
+      }),
+      env,
+      { now: () => now, enableMemoryCache: true }
+    );
+    expect(getRes.status).toBe(200);
+    const initialCfg = (await getRes.json()) as AdminRuntimeConfigResponse;
+    expect(initialCfg.dailyLlmCap).toBe(10000);
+    expect(initialCfg.ipRateLimitMax).toBe(6);
+    expect(initialCfg.ipRateLimitMaxOverride).toBeNull();
+
+    // 2. Override ipRateLimitMax -> 1 and dailyLlmCap -> 12000
+    const updRes = await handleWorkerRequest(
+      new Request("https://api.example.com/api/admin/config", {
+        method: "POST",
+        headers: {
+          Origin: "https://dveissre.github.io",
+          "Content-Type": "application/json",
+          "X-Admin-Key": "adm-cfg",
+        },
+        body: JSON.stringify({ ipRateLimitMax: 1, dailyLlmCap: 12000 }),
+      }),
+      env,
+      { now: () => now, enableMemoryCache: true }
+    );
+    expect(updRes.status).toBe(200);
+    const updatedCfg = (await updRes.json()) as AdminRuntimeConfigResponse;
+    expect(updatedCfg.ipRateLimitMax).toBe(1);
+    expect(updatedCfg.ipRateLimitMaxOverride).toBe(1);
+    expect(updatedCfg.dailyLlmCap).toBe(12000);
+
+    // 3. First live craft succeeds, second live craft within 60s hits 429 with updated limit "1 次"
+    const sessionRes = await handleWorkerRequest(
+      new Request("https://api.example.com/api/session", {
+        method: "POST",
+        headers: { Origin: "https://dveissre.github.io", "Content-Type": "application/json" },
+        body: JSON.stringify({ turnstileToken: "ok" }),
+      }),
+      env,
+      { now: () => now, verifyTurnstile: async () => true, enableMemoryCache: true }
+    );
+    const { token } = (await sessionRes.json()) as SessionResponse;
+
+    const craft1 = await handleWorkerRequest(
+      new Request("https://api.example.com/api/craft", {
+        method: "POST",
+        headers: {
+          Origin: "https://dveissre.github.io",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ a: "水", b: "火" }),
+      }),
+      env,
+      {
+        now: () => now,
+        enableMemoryCache: true,
+        synthesize: async () => ({
+          ok: true,
+          synthesis: { result: "汽", reason: "水火相蒸成汽", alternatives: [] },
+          usage: { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0 },
+          rawContent: "",
+        }),
+        generateFlavor: async () => "蒸云化雨",
+      }
+    );
+    expect(craft1.status).toBe(200);
+
+    const craft2 = await handleWorkerRequest(
+      new Request("https://api.example.com/api/craft", {
+        method: "POST",
+        headers: {
+          Origin: "https://dveissre.github.io",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ a: "金", b: "火" }),
+      }),
+      env,
+      {
+        now: () => now + 1000,
+        enableMemoryCache: true,
+        synthesize: async () => ({
+          ok: true,
+          synthesis: { result: "熔", reason: "烈火熔金", alternatives: [] },
+          usage: { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0 },
+          rawContent: "",
+        }),
+      }
+    );
+    expect(craft2.status).toBe(429);
+    const errBody = (await craft2.json()) as { error: string; code: string };
+    expect(errBody.code).toBe("IP_RATE_LIMITED");
+    expect(errBody.error).toContain("每分钟限 1 次");
+
+    // 4. Reset overrides back to null restores wrangler.toml defaults
+    const resetRes = await handleWorkerRequest(
+      new Request("https://api.example.com/api/admin/config", {
+        method: "POST",
+        headers: {
+          Origin: "https://dveissre.github.io",
+          "Content-Type": "application/json",
+          "X-Admin-Key": "adm-cfg",
+        },
+        body: JSON.stringify({ ipRateLimitMax: null, dailyLlmCap: null }),
+      }),
+      env,
+      { now: () => now + 2000, enableMemoryCache: true }
+    );
+    expect(resetRes.status).toBe(200);
+    const resetCfg = (await resetRes.json()) as AdminRuntimeConfigResponse;
+    expect(resetCfg.ipRateLimitMax).toBe(6);
+    expect(resetCfg.ipRateLimitMaxOverride).toBeNull();
+    expect(resetCfg.dailyLlmCap).toBe(10000);
+    expect(resetCfg.dailyLlmCapOverride).toBeNull();
+    resetWorkerRuntimeCache();
   });
 });

@@ -240,6 +240,25 @@ export interface AdminMonitorDailyUsageItem {
   updatedAt: number;
 }
 
+export interface AdminRuntimeConfigResponse {
+  ok: boolean;
+  dailyLlmCap: number;
+  dailyLlmCapOverride: number | null;
+  dailyLlmCapDefault: number;
+  ipRateLimitMax: number;
+  ipRateLimitMaxOverride: number | null;
+  ipRateLimitMaxDefault: number;
+  ipRateLimitWindowSec: number;
+  updatedAt: number;
+}
+
+export interface AdminRuntimeConfigUpdateRequest {
+  /** Positive integer to override daily cap, or null to restore wrangler.toml default */
+  dailyLlmCap?: number | null;
+  /** Positive integer to override per-IP rate limit per window, or null to restore default */
+  ipRateLimitMax?: number | null;
+}
+
 export interface AdminMonitorResponse {
   serverTime: number;
   todayKey: string;
@@ -253,6 +272,7 @@ export interface AdminMonitorResponse {
   todayRecipes: number;
   todayLlmCalls: number;
   dailyLlmCap: number;
+  runtimeConfig?: AdminRuntimeConfigResponse;
   levelCounts: {
     l1: number;
     l2: number;

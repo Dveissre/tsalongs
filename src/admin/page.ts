@@ -11,6 +11,8 @@ import type {
   AdminRerollResponse,
   AdminReverseCandidate,
   AdminReverseRerollResponse,
+  AdminRuntimeConfigResponse,
+  AdminRuntimeConfigUpdateRequest,
   AdminSynthesisTreeNode,
   AdminVerifyResponse,
   ApiErrorResponse,
@@ -301,7 +303,7 @@ class AdminStandaloneApp {
         <div class="panel-card">
           <h2 class="panel-card-title">
             <span>目标后端配置</span>
-            <span style="font-size:12px;font-weight:400;color:var(--ink-muted);">单字风味、反向写入、配方覆写均按此处勾选同步写入</span>
+            <span style="font-size:12px;font-weight:400;color:var(--ink-muted);">动态限流、单字风味、反向写入、配方覆写均按此处勾选同步写入</span>
           </h2>
           <div class="row">
             <label class="check-label">
@@ -815,6 +817,41 @@ class AdminStandaloneApp {
             })
             .join("")}</div>`;
 
+    const cfg = data.runtimeConfig;
+    const ipCapCur = cfg?.ipRateLimitMax ?? 6;
+    const ipCapDef = cfg?.ipRateLimitMaxDefault ?? 6;
+    const ipCapWin = cfg?.ipRateLimitWindowSec ?? 60;
+    const ipCapOverridden = cfg?.ipRateLimitMaxOverride !== null && cfg?.ipRateLimitMaxOverride !== undefined;
+    const dailyCapCur = cfg?.dailyLlmCap ?? data.dailyLlmCap;
+    const dailyCapDef = cfg?.dailyLlmCapDefault ?? data.dailyLlmCap;
+    const dailyCapOverridden = cfg?.dailyLlmCapOverride !== null && cfg?.dailyLlmCapOverride !== undefined;
+
+    const runtimeConfigCardHtml = `
+      <div class="panel-card">
+        <h3 class="panel-card-title">
+          <span>动态限流与日额度配置</span>
+          <span style="font-size:12px;font-weight:400;color:var(--ink-muted);">写入 D1 即刻生效（跨节点最多 15 秒同步，无需重新 deploy；按顶部所选后端写入）</span>
+        </h3>
+        <div class="row" style="align-items:flex-end;">
+          <label class="field" style="width:210px;">
+            <span>单 IP 限流（次 / ${ipCapWin} 秒）
+              <span class="badge ${ipCapOverridden ? "badge-live" : ""}" style="margin-left:4px;">${ipCapOverridden ? "后台覆盖" : `默认 ${ipCapDef}`}</span>
+            </span>
+            <input id="mon-cfg-ip-max" class="input" type="number" min="1" max="1000" step="1" value="${ipCapCur}" />
+          </label>
+          <label class="field" style="width:220px;">
+            <span>全服每日 AI 上限
+              <span class="badge ${dailyCapOverridden ? "badge-live" : ""}" style="margin-left:4px;">${dailyCapOverridden ? "后台覆盖" : `默认 ${dailyCapDef}`}</span>
+            </span>
+            <input id="mon-cfg-daily-cap" class="input" type="number" min="1" max="1000000" step="100" value="${dailyCapCur}" />
+          </label>
+          <button id="mon-cfg-save-btn" class="btn btn-primary" type="button">保存至所选后端</button>
+          <button id="mon-cfg-reset-btn" class="btn" type="button" title="清除 D1 覆盖，回退至 wrangler.toml 默认值">恢复默认</button>
+        </div>
+        <div id="mon-cfg-feedback" class="feedback" style="margin-top:8px;"></div>
+      </div>
+    `;
+
     body.innerHTML = `
       <div class="panel-card">
         <div class="monitor-progress-hero">
@@ -862,6 +899,8 @@ class AdminStandaloneApp {
           </div>
         </div>
       </div>
+
+      ${runtimeConfigCardHtml}
 
       <div class="panel-card">
         <h3 class="panel-card-title">
@@ -928,6 +967,84 @@ class AdminStandaloneApp {
         if (a && b) this.jumpToRecipeEditor(a, b);
       });
     });
+
+    body.querySelector<HTMLButtonElement>("#mon-cfg-save-btn")?.addEventListener("click", () => {
+      void this.handleSaveRuntimeConfig(false);
+    });
+    body.querySelector<HTMLButtonElement>("#mon-cfg-reset-btn")?.addEventListener("click", () => {
+      void this.handleSaveRuntimeConfig(true);
+    });
+  }
+
+  private async handleSaveRuntimeConfig(resetToDefault: boolean): Promise<void> {
+    const fb = this.el<HTMLDivElement>("#mon-cfg-feedback");
+    const saveBtn = this.el<HTMLButtonElement>("#mon-cfg-save-btn");
+    const resetBtn = this.el<HTMLButtonElement>("#mon-cfg-reset-btn");
+    const setFb = (msg: string, isErr = false) => {
+      if (!fb) return;
+      fb.textContent = msg;
+      fb.classList.toggle("is-error", isErr);
+    };
+
+    const targets = this.getActiveTargets();
+    if (targets.length === 0) {
+      setFb("请至少在顶部勾选一个目标后端。", true);
+      return;
+    }
+
+    let payload: AdminRuntimeConfigUpdateRequest;
+    if (resetToDefault) {
+      payload = { dailyLlmCap: null, ipRateLimitMax: null };
+    } else {
+      const ipRaw = Number.parseInt(this.el<HTMLInputElement>("#mon-cfg-ip-max")?.value ?? "", 10);
+      const dailyRaw = Number.parseInt(this.el<HTMLInputElement>("#mon-cfg-daily-cap")?.value ?? "", 10);
+      if (!Number.isFinite(ipRaw) || ipRaw < 1 || ipRaw > 1000) {
+        setFb("单 IP 每分钟上限须为 1–1000 的正整数。", true);
+        return;
+      }
+      if (!Number.isFinite(dailyRaw) || dailyRaw < 1 || dailyRaw > 1_000_000) {
+        setFb("全服每日 AI 上限须为 1–1000000 的正整数。", true);
+        return;
+      }
+      payload = { ipRateLimitMax: ipRaw, dailyLlmCap: dailyRaw };
+    }
+
+    if (saveBtn) saveBtn.disabled = true;
+    if (resetBtn) resetBtn.disabled = true;
+    setFb(resetToDefault ? "正在恢复所选后端默认配置…" : "正在写入所选后端…");
+
+    const results: string[] = [];
+    let hasErr = false;
+    try {
+      for (const target of targets) {
+        try {
+          const res = await adminPost<AdminRuntimeConfigResponse>(
+            target.baseUrl,
+            "/api/admin/config",
+            target.key,
+            payload
+          );
+          results.push(
+            `${target.label} ✓（IP ${res.ipRateLimitMax}次/${res.ipRateLimitWindowSec}s · 日上限 ${res.dailyLlmCap}）`
+          );
+        } catch (err) {
+          hasErr = true;
+          results.push(`${target.label} ✕：${err instanceof Error ? err.message : "写入失败"}`);
+        }
+      }
+      await this.refreshMonitor(false);
+      // Re-query feedback element since refreshMonitor re-rendered monitor-body
+      const freshFb = this.el<HTMLDivElement>("#mon-cfg-feedback");
+      if (freshFb) {
+        freshFb.textContent = results.join(" ｜ ");
+        freshFb.classList.toggle("is-error", hasErr);
+      }
+    } finally {
+      const freshSave = this.el<HTMLButtonElement>("#mon-cfg-save-btn");
+      const freshReset = this.el<HTMLButtonElement>("#mon-cfg-reset-btn");
+      if (freshSave) freshSave.disabled = false;
+      if (freshReset) freshReset.disabled = false;
+    }
   }
 
   private async refreshVerifyStats(): Promise<void> {
