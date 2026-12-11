@@ -282,21 +282,27 @@ export function renderChronicleModal(
       `;
     } else if (st.def.bowuKind === "colors" && st.def.bowuGroups?.[0]) {
       const group = st.def.bowuGroups[0];
-      const coords = [
-        { x: 30, y: 152 },
-        { x: 80, y: 112 },
-        { x: 130, y: 84 },
-        { x: 180, y: 74 },
-        { x: 230, y: 84 },
-        { x: 280, y: 112 },
-        { x: 330, y: 152 },
-      ];
+      const cx = 180;
+      const cy = 222;
+      const rMain = 154;
+      const horizonY = 188;
+      const dy = cy - horizonY;
+      const arcPath = (r: number): string => {
+        const dx = Math.sqrt(r * r - dy * dy);
+        const x1 = (cx - dx).toFixed(1);
+        const x2 = (cx + dx).toFixed(1);
+        return `M ${x1},${horizonY} A ${r},${r} 0 0 1 ${x2},${horizonY}`;
+      };
+
       const cells = group.chars
         .map((ch, idx) => {
-          const p = coords[idx];
+          const deg = -148.5 + idx * 19.5;
+          const rad = (deg * Math.PI) / 180;
+          const x = (cx + Math.cos(rad) * rMain).toFixed(1);
+          const y = (cy + Math.sin(rad) * rMain).toFixed(1);
           return renderBowuCell(ch, {
             extraClass: "bowu-abs-cell is-color-cell",
-            style: `left:${p.x}px;top:${p.y}px;`,
+            style: `left:${x}px;top:${y}px;`,
             accent: group.accentColors?.[idx],
           });
         })
@@ -306,12 +312,12 @@ export function renderChronicleModal(
         <div class="bowu-visual-wrap">
           <div class="bowu-stage bowu-stage-colors">
             <svg class="bowu-svg" viewBox="0 0 360 218" aria-hidden="true">
-              <path d="M 14,164 Q 180,-24 346,164" class="bowu-line is-dashed is-faint" />
-              <path d="M 30,152 Q 180,-4 330,152" class="bowu-line" />
-              <path d="M 52,164 Q 180,36 308,164" class="bowu-line is-faint" />
-              <line x1="14" y1="190" x2="346" y2="190" class="bowu-line" />
-              <line x1="14" y1="185" x2="14" y2="195" class="bowu-line" />
-              <line x1="346" y1="185" x2="346" y2="195" class="bowu-line" />
+              <path d="${arcPath(176)}" class="bowu-line is-dashed is-faint" />
+              <path d="${arcPath(rMain)}" class="bowu-line" />
+              <path d="${arcPath(128)}" class="bowu-line is-faint" />
+              <line x1="7" y1="${horizonY}" x2="353" y2="${horizonY}" class="bowu-line" />
+              <line x1="7" y1="${horizonY - 4}" x2="7" y2="${horizonY + 4}" class="bowu-line" />
+              <line x1="353" y1="${horizonY - 4}" x2="353" y2="${horizonY + 4}" class="bowu-line" />
             </svg>
             ${cells}
           </div>

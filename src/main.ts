@@ -390,6 +390,60 @@ function spawnCanvasTile(
   return tile;
 }
 
+// Canonical Five-Elements generating cycle (五行相生) clockwise on a regular pentagon:
+// 木 -> 火 -> 土 -> 金 -> 水 (internal pentagram is the overcoming cycle 五行相克)
+const PENTAGON_STARTER_ORDER = ["木", "火", "土", "金", "水"] as const;
+
+function isFreshSave(state: LocalSaveState): boolean {
+  return (
+    state.discovered.length === STARTER_CHARS.length &&
+    Object.keys(state.recipes).length === 0 &&
+    state.failedPairs.length === 0
+  );
+}
+
+function spawnStarterPentagon(): void {
+  const pane = document.querySelector<HTMLElement>("#canvas-pane");
+  if (!pane) return;
+  const rect = pane.getBoundingClientRect();
+  const width = rect.width || 600;
+  const height = rect.height || 420;
+  const cx = width / 2;
+  const cy = height / 2;
+  const radius = Math.max(76, Math.min(112, Math.round(Math.min(width, height) * 0.28)));
+
+  canvasTiles = [];
+  topZ = 10;
+  const bornIds: number[] = [];
+  for (let i = 0; i < PENTAGON_STARTER_ORDER.length; i += 1) {
+    const ch = PENTAGON_STARTER_ORDER[i];
+    const rad = ((-90 + i * 72) * Math.PI) / 180;
+    const rawX = cx + Math.cos(rad) * radius - TILE_SIZE / 2;
+    const rawY = cy + Math.sin(rad) * radius - TILE_SIZE / 2;
+    const pos = clampToCanvas(rawX, rawY);
+    const tile: CanvasTile = {
+      id: nextTileId++,
+      char: ch,
+      x: pos.x,
+      y: pos.y,
+      z: ++topZ,
+      merging: false,
+      craftedUnread: false,
+    };
+    canvasTiles.push(tile);
+    bornIds.push(tile.id);
+  }
+  renderCanvas();
+  for (const id of bornIds) {
+    const el = pane.querySelector<HTMLDivElement>(`.canvas-tile[data-id="${id}"]`);
+    if (el) {
+      el.classList.remove("is-born");
+      void el.offsetWidth;
+      el.classList.add("is-born");
+    }
+  }
+}
+
 function removeCanvasTile(id: number): void {
   canvasTiles = canvasTiles.filter((t) => t.id !== id);
   if (canvasTiles.length === 0) topZ = 10;
@@ -1296,7 +1350,7 @@ function mountApp(): void {
           </button>
           <button id="admin-btn" class="top-btn" type="button" style="${adminVisible ? "" : "display:none"}">后台</button>
           <button id="chronicle-btn" class="top-btn top-btn-chronicle" type="button">纪略</button>
-          <button id="clear-canvas-btn" class="top-btn" type="button">清案</button>
+          <button id="clear-canvas-btn" class="top-btn" type="button">清空</button>
           <button id="save-btn" class="top-btn" type="button">存档</button>
         </div>
       </header>
@@ -1401,6 +1455,13 @@ function mountApp(): void {
   renderSidebar();
   renderCanvas();
   attachSidebarInteractions();
+  if (isFreshSave(save)) {
+    window.requestAnimationFrame(() => {
+      if (isFreshSave(save) && canvasTiles.length === 0) {
+        spawnStarterPentagon();
+      }
+    });
+  }
 
   const revealAndOpenAdmin = () => {
     adminVisible = true;
@@ -1683,7 +1744,11 @@ function mountApp(): void {
     canvasTiles = [];
     topZ = 10;
     renderSidebar();
-    renderCanvas();
+    if (isFreshSave(save)) {
+      spawnStarterPentagon();
+    } else {
+      renderCanvas();
+    }
     updateHeaderStats();
     document.querySelector("#save-modal")?.classList.remove("is-open");
     showToast("进度已重置");
