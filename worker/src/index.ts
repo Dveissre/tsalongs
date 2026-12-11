@@ -6,6 +6,10 @@ import type {
   AdminFlavorUpdateRequest,
   AdminFlavorUpdateResponse,
   AdminLookupResponse,
+  AdminMonitorDailyUsageItem,
+  AdminMonitorDiscoveryItem,
+  AdminMonitorRecipeItem,
+  AdminMonitorResponse,
   AdminOverrideRequest,
   AdminOverrideResponse,
   AdminRankedCandidate,
@@ -29,6 +33,7 @@ import {
   STARTER_CHARS,
   TONGYONG_TOTAL_COUNT,
   getCharLevel,
+  getTongyongIndex,
   isValidTongyongChar,
   normalizeCandidateChar,
   normalizePairKey,
@@ -108,6 +113,81 @@ async function lookupPresetRecipe(
   } catch {
     return null;
   }
+}
+
+async function lookupPresetFlavor(db: D1Database, char: string | null): Promise<string> {
+  if (!char) return "";
+  try {
+    const row = await db
+      .prepare("SELECT flavor FROM preset_flavors WHERE char = ?")
+      .bind(char)
+      .first<{ flavor?: string }>();
+    return typeof row?.flavor === "string" ? row.flavor.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+async function upsertPresetFlavor(
+  db: D1Database,
+  char: string,
+  flavor: string,
+  now: number
+): Promise<void> {
+  try {
+    await db
+      .prepare(
+        "INSERT INTO preset_flavors (char, flavor, updated_at) VALUES (?, ?, ?) ON CONFLICT(char) DO UPDATE SET flavor = excluded.flavor, updated_at = excluded.updated_at"
+      )
+      .bind(char, flavor, now)
+      .run();
+  } catch {
+    // Auto-create table on first write if migration 0008 has not been applied yet
+    await db
+      .prepare(
+        "CREATE TABLE IF NOT EXISTS preset_flavors (char TEXT PRIMARY KEY, flavor TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)"
+      )
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO preset_flavors (char, flavor, updated_at) VALUES (?, ?, ?) ON CONFLICT(char) DO UPDATE SET flavor = excluded.flavor, updated_at = excluded.updated_at"
+      )
+      .bind(char, flavor, now)
+      .run();
+  }
+}
+
+async function deletePresetFlavor(db: D1Database, char: string): Promise<void> {
+  try {
+    await db.prepare("DELETE FROM preset_flavors WHERE char = ?").bind(char).run();
+  } catch {
+    // Ignore if preset_flavors table does not exist yet
+  }
+}
+
+async function countTotalPresetFlavors(db: D1Database): Promise<number> {
+  try {
+    const row = await db
+      .prepare("SELECT COUNT(*) AS cnt FROM preset_flavors")
+      .first<{ cnt: number }>();
+    return Number(row?.cnt ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+async function getAdminCharFlavor(db: D1Database, char: string | null): Promise<string> {
+  if (!char) return "";
+  const live = await getCharFlavor(db, char);
+  if (live) return live;
+  return lookupPresetFlavor(db, char);
+}
+
+function getTodayStartMs(now = Date.now()): number {
+  const offset = 8 * 3600 * 1000;
+  const shifted = now + offset;
+  const dayStartShifted = Math.floor(shifted / 86_400_000) * 86_400_000;
+  return dayStartShifted - offset;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
@@ -511,15 +591,24 @@ async function handleCraft(
       isFirstDiscovery = (insertDiscovered.meta.changes ?? 0) === 1;
 
       if (isFirstDiscovery) {
-        flavor = await deps.generateFlavor({
-          apiKey: env.DEEPSEEK_API_KEY,
-          model,
-          char: resultChar,
-        });
-        if (flavor) {
+        const presetFlavor = await lookupPresetFlavor(env.DB, resultChar);
+        if (presetFlavor) {
+          flavor = presetFlavor;
           await env.DB.prepare("UPDATE discovered_chars SET flavor = ? WHERE char = ?")
             .bind(flavor, resultChar)
             .run();
+          await deletePresetFlavor(env.DB, resultChar);
+        } else {
+          flavor = await deps.generateFlavor({
+            apiKey: env.DEEPSEEK_API_KEY,
+            model,
+            char: resultChar,
+          });
+          if (flavor) {
+            await env.DB.prepare("UPDATE discovered_chars SET flavor = ? WHERE char = ?")
+              .bind(flavor, resultChar)
+              .run();
+          }
         }
       } else {
         flavor = await getCharFlavor(env.DB, resultChar);
@@ -645,7 +734,7 @@ async function handleAdminLookup(
 
   const preset = row ? null : await lookupPresetRecipe(env.DB, pair.pairKey);
   const activeResult = row ? row.result_char : (preset?.result_char ?? null);
-  const flavor = activeResult ? await getCharFlavor(env.DB, activeResult) : "";
+  const flavor = activeResult ? await getAdminCharFlavor(env.DB, activeResult) : "";
   const payload: AdminLookupResponse = {
     pairKey: pair.pairKey,
     a: pair.charA,
@@ -723,7 +812,7 @@ async function handleAdminReroll(
       rank: index + 1,
       char: item.char,
       reason: item.reason,
-      existingFlavor: await getCharFlavor(env.DB, item.char),
+      existingFlavor: await getAdminCharFlavor(env.DB, item.char),
     }))
   );
 
@@ -780,7 +869,7 @@ async function handleAdminDraft(
       model,
       char: resultChar,
     }),
-    getCharFlavor(env.DB, resultChar),
+    getAdminCharFlavor(env.DB, resultChar),
   ]);
 
   const payload: AdminDraftResponse = {
@@ -875,23 +964,33 @@ async function handleAdminOverride(
       .run();
     hidden = true;
 
-    // Only update flavor if the char has ALREADY been discovered globally; never pre-insert into discovered_chars.
+    // Update live flavor if already discovered; otherwise store in hidden `preset_flavors`
+    // without touching `discovered_chars` (preserving genuine First Discovery 始制).
     const discRow = await env.DB.prepare(
       "SELECT char, first_pair_key, flavor, discovered_at FROM discovered_chars WHERE char = ?"
     )
       .bind(resultChar)
       .first<DiscoveredCharDetailRow>();
 
+    const providedFlavor = cleanFlavor(input.flavor ?? "");
     if (discRow) {
       const existingFlavor = discRow.flavor ?? "";
-      const providedFlavor = cleanFlavor(input.flavor ?? "");
       if (providedFlavor && (input.overwriteFlavor || !existingFlavor)) {
         finalFlavor = providedFlavor;
         await env.DB.prepare("UPDATE discovered_chars SET flavor = ? WHERE char = ?")
           .bind(finalFlavor, resultChar)
           .run();
+        await deletePresetFlavor(env.DB, resultChar);
       } else {
         finalFlavor = existingFlavor;
+      }
+    } else {
+      const existingPreset = await lookupPresetFlavor(env.DB, resultChar);
+      if (providedFlavor && (input.overwriteFlavor || !existingPreset)) {
+        finalFlavor = providedFlavor;
+        await upsertPresetFlavor(env.DB, resultChar, finalFlavor, now);
+      } else {
+        finalFlavor = existingPreset;
       }
     }
   } else {
@@ -1101,12 +1200,13 @@ async function handleAdminChar(
     return errorResponse("请输入一个合法的通规简体单字。", "INVALID_CHAR", 400, allowOrigin);
   }
 
-  const [discRow, edges] = await Promise.all([
+  const [discRow, presetFlavor, edges] = await Promise.all([
     env.DB.prepare(
       "SELECT char, first_pair_key, flavor, discovered_at FROM discovered_chars WHERE char = ?"
     )
       .bind(target)
       .first<DiscoveredCharDetailRow>(),
+    lookupPresetFlavor(env.DB, target),
     loadMergedActiveEdges(env.DB),
   ]);
 
@@ -1232,7 +1332,8 @@ async function handleAdminChar(
     level: rawLevel === 0 ? null : rawLevel,
     isStarter: starterSet.has(target),
     discovered: Boolean(discRow),
-    flavor: discRow?.flavor ?? "",
+    flavor: discRow?.flavor || presetFlavor || "",
+    flavorIsPreset: !discRow && Boolean(presetFlavor),
     firstPairKey: discRow?.first_pair_key ?? null,
     discoveredAt: discRow?.discovered_at ?? null,
     reachable,
@@ -1298,13 +1399,9 @@ async function handleAdminFlavor(
     await env.DB.prepare("UPDATE discovered_chars SET flavor = ? WHERE char = ?")
       .bind(nextFlavor, target)
       .run();
-  } else if (!input.regenerate) {
-    return errorResponse(
-      "该字尚未被全服发现，暂不能提前写入风味（以免影响「始制」记录）。",
-      "CHAR_NOT_UNLOCKED",
-      400,
-      allowOrigin
-    );
+    await deletePresetFlavor(env.DB, target);
+  } else {
+    await upsertPresetFlavor(env.DB, target, nextFlavor, deps.now());
   }
 
   const payload: AdminFlavorUpdateResponse = {
@@ -1312,6 +1409,142 @@ async function handleAdminFlavor(
     char: target,
     flavor: nextFlavor,
     discovered: Boolean(existingRow),
+    preset: !existingRow,
+  };
+  return jsonResponse(payload, 200, allowOrigin);
+}
+
+async function handleAdminMonitor(
+  request: Request,
+  env: Env,
+  allowOrigin: string | null,
+  deps: Required<WorkerDeps>
+): Promise<Response> {
+  const authErr = await requireAdminAuth(request, env, allowOrigin);
+  if (authErr) return authErr;
+
+  let input: { limit?: unknown } = {};
+  try {
+    input = (await request.json()) as { limit?: unknown };
+  } catch {
+    input = {};
+  }
+  const rawLimit = Number(input?.limit ?? 50);
+  const limit = Number.isFinite(rawLimit) ? Math.max(5, Math.min(200, Math.floor(rawLimit))) : 50;
+
+  const now = deps.now();
+  const todayKey = getTodayKey(now);
+  const todayStartMs = getTodayStartMs(now);
+  const dailyLlmCap = parsePositiveInt(env.DAILY_LLM_CAP, 3000);
+
+  const [
+    allDiscoveredRows,
+    recipesCountRow,
+    nullRecipesCountRow,
+    totalPresets,
+    totalPresetFlavors,
+    todayDiscRow,
+    todayRecRow,
+    todayUsageRow,
+    recentDiscRes,
+    recentRecRes,
+    usageHistRes,
+  ] = await Promise.all([
+    env.DB.prepare("SELECT char FROM discovered_chars").all<{ char: string }>(),
+    env.DB.prepare("SELECT COUNT(*) AS cnt FROM recipes").first<{ cnt: number }>(),
+    env.DB.prepare("SELECT COUNT(*) AS cnt FROM recipes WHERE result_char IS NULL").first<{
+      cnt: number;
+    }>(),
+    countTotalPresets(env.DB),
+    countTotalPresetFlavors(env.DB),
+    env.DB.prepare("SELECT COUNT(*) AS cnt FROM discovered_chars WHERE discovered_at >= ?")
+      .bind(todayStartMs)
+      .first<{ cnt: number }>(),
+    env.DB.prepare("SELECT COUNT(*) AS cnt FROM recipes WHERE created_at >= ?")
+      .bind(todayStartMs)
+      .first<{ cnt: number }>(),
+    env.DB.prepare("SELECT llm_calls FROM daily_usage WHERE day = ?")
+      .bind(todayKey)
+      .first<{ llm_calls: number }>(),
+    env.DB.prepare(
+      "SELECT d.char, d.first_pair_key, d.flavor, d.discovered_at, r.reason, r.model FROM discovered_chars d LEFT JOIN recipes r ON r.pair_key = d.first_pair_key WHERE d.discovered_at > 0 ORDER BY d.discovered_at DESC LIMIT ?"
+    )
+      .bind(limit)
+      .all<{
+        char: string;
+        first_pair_key: string | null;
+        flavor: string;
+        discovered_at: number;
+        reason: string | null;
+        model: string | null;
+      }>(),
+    env.DB.prepare(
+      "SELECT pair_key, char_a, char_b, result_char, reason, model, created_at FROM recipes ORDER BY created_at DESC LIMIT 30"
+    ).all<RecipeRow>(),
+    env.DB.prepare(
+      "SELECT day, llm_calls, updated_at FROM daily_usage ORDER BY day DESC LIMIT 7"
+    ).all<{ day: string; llm_calls: number; updated_at: number }>(),
+  ]);
+
+  let l1 = 0;
+  let l2 = 0;
+  let l3 = 0;
+  const discoveredList = allDiscoveredRows.results ?? [];
+  for (const row of discoveredList) {
+    const lv = getCharLevel(row.char);
+    if (lv === 1) l1 += 1;
+    else if (lv === 2) l2 += 1;
+    else if (lv === 3) l3 += 1;
+  }
+
+  const recentDiscoveries: AdminMonitorDiscoveryItem[] = (recentDiscRes.results ?? []).map((r) => {
+    const lv = getCharLevel(r.char);
+    const tyIdx = getTongyongIndex(r.char);
+    return {
+      char: r.char,
+      level: lv === 0 ? null : lv,
+      tongyongIndex: tyIdx <= TONGYONG_TOTAL_COUNT ? tyIdx : null,
+      firstPairKey: r.first_pair_key,
+      flavor: r.flavor ?? "",
+      reason: r.reason ?? "",
+      model: r.model ?? "",
+      discoveredAt: Number(r.discovered_at ?? 0),
+    };
+  });
+
+  const recentRecipes: AdminMonitorRecipeItem[] = (recentRecRes.results ?? []).map((r) => ({
+    pairKey: r.pair_key,
+    a: r.char_a,
+    b: r.char_b,
+    result: r.result_char ?? null,
+    reason: r.reason ?? "",
+    model: r.model ?? "",
+    createdAt: Number(r.created_at ?? 0),
+  }));
+
+  const dailyUsageHistory: AdminMonitorDailyUsageItem[] = (usageHistRes.results ?? []).map((r) => ({
+    day: r.day,
+    llmCalls: Number(r.llm_calls ?? 0),
+    updatedAt: Number(r.updated_at ?? 0),
+  }));
+
+  const payload: AdminMonitorResponse = {
+    serverTime: now,
+    todayKey,
+    totalPool: TONGYONG_TOTAL_COUNT,
+    totalDiscovered: discoveredList.length,
+    totalRecipes: Number(recipesCountRow?.cnt ?? 0),
+    totalNullRecipes: Number(nullRecipesCountRow?.cnt ?? 0),
+    totalPresets,
+    totalPresetFlavors,
+    todayDiscovered: Number(todayDiscRow?.cnt ?? 0),
+    todayRecipes: Number(todayRecRow?.cnt ?? 0),
+    todayLlmCalls: Number(todayUsageRow?.llm_calls ?? 0),
+    dailyLlmCap,
+    levelCounts: { l1, l2, l3 },
+    recentDiscoveries,
+    recentRecipes,
+    dailyUsageHistory,
   };
   return jsonResponse(payload, 200, allowOrigin);
 }
@@ -1482,6 +1715,9 @@ export async function handleWorkerRequest(
   }
   if (request.method === "POST" && url.pathname === "/api/admin/verify") {
     return handleAdminVerify(request, env, allowOrigin);
+  }
+  if (request.method === "POST" && url.pathname === "/api/admin/monitor") {
+    return handleAdminMonitor(request, env, allowOrigin, deps);
   }
   if (request.method === "POST" && url.pathname === "/api/admin/char") {
     return handleAdminChar(request, env, allowOrigin);

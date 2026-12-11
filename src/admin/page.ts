@@ -4,6 +4,7 @@ import type {
   AdminDraftResponse,
   AdminFlavorUpdateResponse,
   AdminLookupResponse,
+  AdminMonitorResponse,
   AdminOverrideRequest,
   AdminOverrideResponse,
   AdminRankedCandidate,
@@ -52,6 +53,29 @@ function formatTime(ts: number | null): string {
   }
 }
 
+function formatRelativeTime(ts: number | null, now = Date.now()): string {
+  if (!ts) return "—";
+  const diffSec = Math.max(0, Math.floor((now - ts) / 1000));
+  if (diffSec < 10) return "刚刚";
+  if (diffSec < 60) return `${diffSec} 秒前`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} 小时前`;
+  const diffDay = Math.floor(diffHour / 24);
+  return `${diffDay} 天前`;
+}
+
+function formatRecipeSourceBadge(model: string): { cls: string; text: string } {
+  if (!model) return { cls: "badge", text: "未知" };
+  if (model === "admin") return { cls: "badge badge-danger", text: "后台" };
+  if (model.startsWith("preset:") || model === "preset") {
+    return { cls: "badge badge-preset", text: "预设晋升" };
+  }
+  if (model === "seed") return { cls: "badge badge-preset", text: "种子" };
+  return { cls: "badge badge-live", text: "实时 AI" };
+}
+
 async function adminPost<T>(
   baseUrl: string,
   path: string,
@@ -86,7 +110,16 @@ class AdminStandaloneApp {
   private adminKey = sessionStorage.getItem(ADMIN_KEY_STORAGE) ?? "";
   private primaryBaseUrl = localStorage.getItem(ADMIN_PRIMARY_URL_STORAGE) ?? API_BASE_URL;
   private verifyInfo: AdminVerifyResponse | null = null;
-  private activeTab: "char" | "recipe" = "char";
+  private activeTab: "monitor" | "char" | "recipe" = "monitor";
+  private monitorData: AdminMonitorResponse | null = null;
+  private monitorIntervalSec = 10;
+  private monitorLimit = 50;
+  private monitorTimer: number | null = null;
+  private monitorLoading = false;
+  private monitorSeenChars = new Set<string>();
+  private monitorNewChars = new Set<string>();
+  private monitorLastRefreshedAt = 0;
+  private visibilityBound = false;
   private routeView: "visual" | "outline" | "steps" = "visual";
   private treeOrientation: TreeOrientation = "h";
   private treeExpandDup = false;
@@ -293,11 +326,42 @@ class AdminStandaloneApp {
 
         <div class="tab-bar">
           <div class="tab-group" role="tablist">
+            <button id="tab-monitor-btn" class="tab-btn${this.activeTab === "monitor" ? " is-active" : ""}" type="button" role="tab">全服监控</button>
             <button id="tab-char-btn" class="tab-btn${this.activeTab === "char" ? " is-active" : ""}" type="button" role="tab">单字档案与合成树</button>
             <button id="tab-recipe-btn" class="tab-btn${this.activeTab === "recipe" ? " is-active" : ""}" type="button" role="tab">配方管理与覆写</button>
           </div>
           <button id="refresh-stats-btn" class="btn btn-sm" type="button">刷新库统计</button>
         </div>
+
+        <!-- ==================== TAB 0: GLOBAL LIVE MONITOR ==================== -->
+        <section id="pane-monitor" style="${this.activeTab === "monitor" ? "" : "display:none"}" class="pane-wrap">
+          <div class="panel-card">
+            <div class="monitor-bar">
+              <div class="monitor-live-indicator">
+                <span id="monitor-live-dot" class="monitor-dot${this.monitorIntervalSec > 0 ? " is-live" : ""}"></span>
+                <strong id="monitor-status-text">${this.monitorIntervalSec > 0 ? `自动刷新（每 ${this.monitorIntervalSec} 秒）` : "自动刷新已暂停"}</strong>
+                <span id="monitor-updated-at" style="color:var(--ink-muted);font-size:12px;">等待加载…</span>
+              </div>
+              <div class="row">
+                <select id="monitor-interval-select" class="input" style="width:auto;height:28px;font-size:12px;">
+                  <option value="5"${this.monitorIntervalSec === 5 ? " selected" : ""}>每 5 秒</option>
+                  <option value="10"${this.monitorIntervalSec === 10 ? " selected" : ""}>每 10 秒</option>
+                  <option value="30"${this.monitorIntervalSec === 30 ? " selected" : ""}>每 30 秒</option>
+                  <option value="0"${this.monitorIntervalSec === 0 ? " selected" : ""}>仅手动</option>
+                </select>
+                <select id="monitor-limit-select" class="input" style="width:auto;height:28px;font-size:12px;">
+                  <option value="50"${this.monitorLimit === 50 ? " selected" : ""}>最新 50 字</option>
+                  <option value="100"${this.monitorLimit === 100 ? " selected" : ""}>最新 100 字</option>
+                  <option value="200"${this.monitorLimit === 200 ? " selected" : ""}>最新 200 字</option>
+                </select>
+                <button id="monitor-refresh-btn" class="btn btn-sm btn-primary" type="button">立即刷新</button>
+              </div>
+            </div>
+            <div id="monitor-feedback" class="feedback"></div>
+          </div>
+
+          <div id="monitor-body" style="margin-top:16px;display:flex;flex-direction:column;gap:16px;"></div>
+        </section>
 
         <!-- ==================== TAB 1: CHAR INSPECTOR ==================== -->
         <section id="pane-char" style="${this.activeTab === "char" ? "" : "display:none"}" class="pane-wrap">
@@ -347,7 +411,7 @@ class AdminStandaloneApp {
           <div class="panel-card" style="margin-top:16px;">
             <h2 class="panel-card-title">覆写编辑</h2>
             <div class="status-box" style="font-size:12px;">
-              说明：覆写有结果配方将写入<strong>隐藏预设表（preset_recipes）</strong>并清除旧实盘缓存，<strong>不会提前标记全服已解锁</strong>；首位玩家合成该组合时仍正常触发「始制」与四字风味生成。
+              说明：覆写有结果配方将写入<strong>隐藏预设表（preset_recipes）</strong>并清除旧实盘缓存，<strong>不会提前标记全服已解锁</strong>；若填写了四字风味且该字尚未解锁，风味会存入<strong>隐藏预置风味表（preset_flavors）</strong>，待首位玩家触发「始制」时直接启用且零额外 AI 消耗。
             </div>
             <div class="row">
               <label class="field" style="width:100px">
@@ -391,6 +455,10 @@ class AdminStandaloneApp {
     if (this.currentCharInfo) {
       this.renderCharInfo(this.currentCharInfo);
     }
+    if (this.activeTab === "monitor") {
+      void this.refreshMonitor(true);
+      this.startMonitorPolling();
+    }
   }
 
   private bindDashboardEvents(): void {
@@ -402,19 +470,59 @@ class AdminStandaloneApp {
     });
 
     this.el<HTMLButtonElement>("#logout-btn")?.addEventListener("click", () => {
+      this.stopMonitorPolling();
       this.adminKey = "";
       this.verifyInfo = null;
       this.currentCharInfo = null;
+      this.monitorData = null;
+      this.monitorSeenChars.clear();
+      this.monitorNewChars.clear();
       sessionStorage.removeItem(ADMIN_KEY_STORAGE);
       this.renderGate("已锁定退出，请重新输入口令。", false, false);
     });
 
     this.el<HTMLButtonElement>("#refresh-stats-btn")?.addEventListener("click", () => {
       void this.refreshVerifyStats();
+      if (this.activeTab === "monitor") {
+        void this.refreshMonitor(true);
+      }
     });
 
+    this.el<HTMLButtonElement>("#tab-monitor-btn")?.addEventListener("click", () => this.switchTab("monitor"));
     this.el<HTMLButtonElement>("#tab-char-btn")?.addEventListener("click", () => this.switchTab("char"));
     this.el<HTMLButtonElement>("#tab-recipe-btn")?.addEventListener("click", () => this.switchTab("recipe"));
+
+    // Tab 0 (Monitor) events
+    this.el<HTMLSelectElement>("#monitor-interval-select")?.addEventListener("change", (ev) => {
+      const val = Number((ev.target as HTMLSelectElement).value);
+      this.monitorIntervalSec = Number.isFinite(val) && val >= 0 ? val : 10;
+      this.updateMonitorStatusBar();
+      if (this.monitorIntervalSec > 0 && this.activeTab === "monitor") {
+        this.startMonitorPolling();
+      } else {
+        this.stopMonitorPolling();
+      }
+    });
+    this.el<HTMLSelectElement>("#monitor-limit-select")?.addEventListener("change", (ev) => {
+      const val = Number((ev.target as HTMLSelectElement).value);
+      this.monitorLimit = Number.isFinite(val) && val >= 5 ? val : 50;
+      void this.refreshMonitor(true);
+    });
+    this.el<HTMLButtonElement>("#monitor-refresh-btn")?.addEventListener("click", () => {
+      void this.refreshMonitor(true);
+    });
+
+    if (!this.visibilityBound) {
+      this.visibilityBound = true;
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          this.stopMonitorPolling();
+        } else if (this.adminKey && this.activeTab === "monitor" && this.monitorIntervalSec > 0) {
+          void this.refreshMonitor(false);
+          this.startMonitorPolling();
+        }
+      });
+    }
 
     // Tab 1 events
     this.el<HTMLFormElement>("#char-search-form")?.addEventListener("submit", (e) => {
@@ -491,14 +599,334 @@ class AdminStandaloneApp {
     }
   }
 
-  private switchTab(tab: "char" | "recipe"): void {
+  private switchTab(tab: "monitor" | "char" | "recipe"): void {
     this.activeTab = tab;
+    this.el("#tab-monitor-btn")?.classList.toggle("is-active", tab === "monitor");
     this.el("#tab-char-btn")?.classList.toggle("is-active", tab === "char");
     this.el("#tab-recipe-btn")?.classList.toggle("is-active", tab === "recipe");
+    const paneMonitor = this.el<HTMLElement>("#pane-monitor");
     const paneChar = this.el<HTMLElement>("#pane-char");
     const paneRecipe = this.el<HTMLElement>("#pane-recipe");
+    if (paneMonitor) paneMonitor.style.display = tab === "monitor" ? "" : "none";
     if (paneChar) paneChar.style.display = tab === "char" ? "" : "none";
     if (paneRecipe) paneRecipe.style.display = tab === "recipe" ? "" : "none";
+
+    if (tab === "monitor") {
+      void this.refreshMonitor(!this.monitorData);
+      this.startMonitorPolling();
+    } else {
+      this.stopMonitorPolling();
+    }
+  }
+
+  // ==================== TAB 0: GLOBAL MONITOR ====================
+  private startMonitorPolling(): void {
+    this.stopMonitorPolling();
+    if (this.monitorIntervalSec <= 0 || this.activeTab !== "monitor" || document.hidden) return;
+    this.monitorTimer = window.setInterval(() => {
+      if (this.activeTab === "monitor" && !document.hidden) {
+        void this.refreshMonitor(false);
+      }
+    }, this.monitorIntervalSec * 1000);
+    this.updateMonitorStatusBar();
+  }
+
+  private stopMonitorPolling(): void {
+    if (this.monitorTimer !== null) {
+      window.clearInterval(this.monitorTimer);
+      this.monitorTimer = null;
+    }
+    this.updateMonitorStatusBar();
+  }
+
+  private updateMonitorStatusBar(): void {
+    const dot = this.el<HTMLSpanElement>("#monitor-live-dot");
+    const statusText = this.el<HTMLElement>("#monitor-status-text");
+    const updatedAt = this.el<HTMLSpanElement>("#monitor-updated-at");
+    const live = this.monitorIntervalSec > 0 && this.activeTab === "monitor" && this.monitorTimer !== null;
+    dot?.classList.toggle("is-live", live);
+    if (statusText) {
+      statusText.textContent =
+        this.monitorIntervalSec > 0 ? `实时监控中（每 ${this.monitorIntervalSec} 秒）` : "自动刷新已暂停";
+    }
+    if (updatedAt) {
+      updatedAt.textContent = this.monitorLastRefreshedAt
+        ? `最后刷新：${formatTime(this.monitorLastRefreshedAt)}`
+        : "等待加载…";
+    }
+  }
+
+  private setMonitorFeedback(text: string, isError = false): void {
+    const el = this.el<HTMLDivElement>("#monitor-feedback");
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle("is-error", isError);
+  }
+
+  private async refreshMonitor(manual: boolean): Promise<void> {
+    if (this.monitorLoading || !this.adminKey) return;
+    this.monitorLoading = true;
+    const btn = this.el<HTMLButtonElement>("#monitor-refresh-btn");
+    if (manual && btn) {
+      btn.disabled = true;
+      btn.textContent = "刷新中…";
+    }
+    try {
+      const data = await adminPost<AdminMonitorResponse>(
+        this.primaryBaseUrl,
+        "/api/admin/monitor",
+        this.adminKey,
+        { limit: this.monitorLimit }
+      );
+      const isInitial = this.monitorSeenChars.size === 0;
+      const freshNew = new Set<string>();
+      for (const item of data.recentDiscoveries) {
+        if (!isInitial && !this.monitorSeenChars.has(item.char)) {
+          freshNew.add(item.char);
+        }
+        this.monitorSeenChars.add(item.char);
+      }
+      if (freshNew.size > 0) {
+        for (const ch of freshNew) this.monitorNewChars.add(ch);
+      } else if (manual) {
+        this.monitorNewChars.clear();
+      }
+
+      this.monitorData = data;
+      this.monitorLastRefreshedAt = Date.now();
+      const chip = this.el<HTMLSpanElement>("#top-stats-chip");
+      if (chip) {
+        chip.textContent = `已发现 ${data.totalDiscovered} · 实盘 ${data.totalRecipes} · 预设 ${data.totalPresets}`;
+      }
+      this.renderMonitor(data);
+      this.updateMonitorStatusBar();
+      this.setMonitorFeedback(
+        freshNew.size > 0
+          ? `发现 ${freshNew.size} 个新解锁汉字：${Array.from(freshNew).join("、")}`
+          : ""
+      );
+    } catch (err) {
+      this.setMonitorFeedback(err instanceof Error ? err.message : "拉取监控数据失败。", true);
+    } finally {
+      this.monitorLoading = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "立即刷新";
+      }
+    }
+  }
+
+  private renderMonitor(data: AdminMonitorResponse): void {
+    const body = this.el<HTMLDivElement>("#monitor-body");
+    if (!body) return;
+
+    const totalPct = ((data.totalDiscovered / Math.max(1, data.totalPool)) * 100).toFixed(2);
+    const l1Pct = Math.min(100, (data.levelCounts.l1 / 3500) * 100).toFixed(1);
+    const l2Pct = Math.min(100, (data.levelCounts.l2 / 3000) * 100).toFixed(1);
+    const l3Pct = Math.min(100, (data.levelCounts.l3 / 1605) * 100).toFixed(1);
+    const llmPct = Math.min(100, (data.todayLlmCalls / Math.max(1, data.dailyLlmCap)) * 100);
+
+    const discoveryRows =
+      data.recentDiscoveries.length === 0
+        ? `<tr><td colspan="6" style="color:var(--ink-muted);text-align:center;padding:18px;">尚无非初始汉字解锁记录。</td></tr>`
+        : data.recentDiscoveries
+            .map((item) => {
+              const isFresh = this.monitorNewChars.has(item.char);
+              const pairParts = item.firstPairKey ? item.firstPairKey.split("|") : [];
+              const pairHtml =
+                pairParts.length === 2
+                  ? `<button class="tree-char-btn" style="font-size:15px;" type="button" data-mon-char="${escapeHtml(pairParts[0])}">${escapeHtml(pairParts[0])}</button> + <button class="tree-char-btn" style="font-size:15px;" type="button" data-mon-char="${escapeHtml(pairParts[1])}">${escapeHtml(pairParts[1])}</button>`
+                  : "—";
+              const src = formatRecipeSourceBadge(item.model);
+              const lvLabel = item.level ? `${["", "一级", "二级", "三级"][item.level]}` : "—";
+              const tyTag = item.tongyongIndex ? `#${String(item.tongyongIndex).padStart(4, "0")}` : "";
+              return `
+                <tr class="${isFresh ? "monitor-row-new" : ""}">
+                  <td style="white-space:nowrap;">
+                    <button class="monitor-char-btn" type="button" data-mon-char="${escapeHtml(item.char)}" title="查看单字档案与合成树">${escapeHtml(item.char)}</button>
+                    ${isFresh ? `<span class="badge badge-new" style="margin-left:5px;">NEW</span>` : ""}
+                  </td>
+                  <td style="white-space:nowrap;font-size:12px;color:var(--ink-secondary);">
+                    <div style="font-family:ui-monospace,Consolas,monospace;font-weight:600;">${tyTag}</div>
+                    <div>${lvLabel}</div>
+                  </td>
+                  <td>
+                    <div class="recipe-pair-expr">${pairHtml}</div>
+                    ${item.reason ? `<div style="font-size:12px;color:var(--ink-secondary);">${escapeHtml(item.reason)}</div>` : ""}
+                  </td>
+                  <td style="font-family:var(--font-serif);font-size:15px;letter-spacing:0.12em;white-space:nowrap;">
+                    ${item.flavor ? `「${escapeHtml(item.flavor)}」` : `<span style="color:var(--ink-muted);font-size:12px;">—</span>`}
+                  </td>
+                  <td><span class="${src.cls}">${src.text}</span></td>
+                  <td style="white-space:nowrap;font-size:12px;color:var(--ink-muted);" title="${escapeHtml(formatTime(item.discoveredAt))}">
+                    <div>${escapeHtml(formatRelativeTime(item.discoveredAt, data.serverTime))}</div>
+                    ${
+                      pairParts.length === 2
+                        ? `<button class="tree-edit-link" type="button" data-mon-edit-a="${escapeHtml(pairParts[0])}" data-mon-edit-b="${escapeHtml(pairParts[1])}">改配方</button>`
+                        : ""
+                    }
+                  </td>
+                </tr>`;
+            })
+            .join("");
+
+    const recentRecipeRows =
+      data.recentRecipes.length === 0
+        ? `<tr><td colspan="4" style="color:var(--ink-muted);text-align:center;padding:14px;">暂无实盘记录。</td></tr>`
+        : data.recentRecipes
+            .map((r) => {
+              const src = formatRecipeSourceBadge(r.model);
+              const resHtml = r.result
+                ? `<button class="tree-char-btn" style="font-size:15px;" type="button" data-mon-char="${escapeHtml(r.result)}">${escapeHtml(r.result)}</button>`
+                : `<span class="badge badge-danger">无果</span>`;
+              return `
+                <tr>
+                  <td class="recipe-pair-expr">
+                    <button class="tree-char-btn" style="font-size:15px;" type="button" data-mon-char="${escapeHtml(r.a)}">${escapeHtml(r.a)}</button>
+                    +
+                    <button class="tree-char-btn" style="font-size:15px;" type="button" data-mon-char="${escapeHtml(r.b)}">${escapeHtml(r.b)}</button>
+                    → ${resHtml}
+                  </td>
+                  <td style="font-size:12px;color:var(--ink-secondary);">${escapeHtml(r.reason || "—")}</td>
+                  <td style="white-space:nowrap;"><span class="${src.cls}">${src.text}</span></td>
+                  <td style="white-space:nowrap;font-size:11px;color:var(--ink-muted);" title="${escapeHtml(formatTime(r.createdAt))}">
+                    ${escapeHtml(formatRelativeTime(r.createdAt, data.serverTime))}
+                    <button class="tree-edit-link" type="button" data-mon-edit-a="${escapeHtml(r.a)}" data-mon-edit-b="${escapeHtml(r.b)}">改</button>
+                  </td>
+                </tr>`;
+            })
+            .join("");
+
+    const usageRows =
+      data.dailyUsageHistory.length === 0
+        ? `<div class="status-box">尚无 AI 每日调用记录。</div>`
+        : `<div class="usage-list">${data.dailyUsageHistory
+            .map((u) => {
+              const pct = Math.min(100, (u.llmCalls / Math.max(1, data.dailyLlmCap)) * 100);
+              return `
+                <div class="usage-row">
+                  <span>${escapeHtml(u.day)}</span>
+                  <div class="progress-track is-thin">
+                    <div class="progress-fill${pct >= 90 ? " is-danger" : pct >= 60 ? " is-gold" : ""}" style="width:${pct.toFixed(1)}%"></div>
+                  </div>
+                  <span style="text-align:right;">${u.llmCalls} / ${data.dailyLlmCap}</span>
+                </div>`;
+            })
+            .join("")}</div>`;
+
+    body.innerHTML = `
+      <div class="panel-card">
+        <div class="monitor-progress-hero">
+          <div class="monitor-hero-top">
+            <div>
+              <span class="monitor-big-num">${data.totalDiscovered.toLocaleString("en-US")}</span>
+              <span class="monitor-big-sub">/ ${data.totalPool.toLocaleString("en-US")} 通规汉字已全服解锁</span>
+            </div>
+            <span class="monitor-pct">${totalPct}%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" style="width:${totalPct}%"></div>
+          </div>
+          <div class="monitor-level-grid">
+            <div class="monitor-level-box">
+              <div class="monitor-level-head"><span>一级字（常用）</span><strong>${data.levelCounts.l1} / 3500（${l1Pct}%）</strong></div>
+              <div class="progress-track is-thin"><div class="progress-fill" style="width:${l1Pct}%"></div></div>
+            </div>
+            <div class="monitor-level-box">
+              <div class="monitor-level-head"><span>二级字（次常用）</span><strong>${data.levelCounts.l2} / 3000（${l2Pct}%）</strong></div>
+              <div class="progress-track is-thin"><div class="progress-fill is-gold" style="width:${l2Pct}%"></div></div>
+            </div>
+            <div class="monitor-level-box">
+              <div class="monitor-level-head"><span>三级字（生僻）</span><strong>${data.levelCounts.l3} / 1605（${l3Pct}%）</strong></div>
+              <div class="progress-track is-thin"><div class="progress-fill is-gold" style="width:${l3Pct}%"></div></div>
+            </div>
+          </div>
+          <div class="monitor-kpi-grid">
+            <div class="meta-box">
+              <div class="meta-label">今日新增（${escapeHtml(data.todayKey)}）</div>
+              <div class="meta-value">+${data.todayDiscovered} 字 · +${data.todayRecipes} 配方</div>
+            </div>
+            <div class="meta-box">
+              <div class="meta-label">今日 AI 实时合成额度</div>
+              <div class="meta-value">${data.todayLlmCalls} / ${data.dailyLlmCap}（${llmPct.toFixed(1)}%）</div>
+            </div>
+            <div class="meta-box">
+              <div class="meta-label">实盘配方缓存</div>
+              <div class="meta-value">${data.totalRecipes} 条（含无果 ${data.totalNullRecipes}）</div>
+            </div>
+            <div class="meta-box">
+              <div class="meta-label">隐藏储备（未解锁）</div>
+              <div class="meta-value">配方 ${data.totalPresets} · 风味 ${data.totalPresetFlavors}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <h3 class="panel-card-title">
+          <span>最新全服解锁汉字（始制动态 · 近 ${data.recentDiscoveries.length} 字）</span>
+          <span style="font-size:12px;font-weight:400;color:var(--ink-muted);">点击任意汉字直接查合成树与改风味</span>
+        </h3>
+        <div style="overflow-x:auto;">
+          <table class="steps-table">
+            <thead>
+              <tr>
+                <th style="width:86px;">汉字</th>
+                <th style="width:76px;">编号</th>
+                <th>始制配方与思路</th>
+                <th style="width:110px;">四字风味</th>
+                <th style="width:86px;">来源</th>
+                <th style="width:94px;">解锁时间</th>
+              </tr>
+            </thead>
+            <tbody>${discoveryRows}</tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="panel-card">
+          <h3 class="panel-card-title">最新实盘合成流水（近 ${data.recentRecipes.length} 条）</h3>
+          <div style="overflow-x:auto;">
+            <table class="steps-table">
+              <thead>
+                <tr>
+                  <th>组合</th>
+                  <th>备注</th>
+                  <th style="width:78px;">来源</th>
+                  <th style="width:86px;">时间</th>
+                </tr>
+              </thead>
+              <tbody>${recentRecipeRows}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <h3 class="panel-card-title">近 7 日 AI 实时合成调用</h3>
+          ${usageRows}
+        </div>
+      </div>
+    `;
+
+    body.querySelectorAll<HTMLElement>("[data-mon-char]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const ch = el.dataset.monChar ?? "";
+        if (!ch) return;
+        this.switchTab("char");
+        const input = this.el<HTMLInputElement>("#char-query-input");
+        if (input) input.value = ch;
+        void this.lookupChar(ch);
+      });
+    });
+
+    body.querySelectorAll<HTMLElement>("[data-mon-edit-a]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const a = el.dataset.monEditA ?? "";
+        const b = el.dataset.monEditB ?? "";
+        if (a && b) this.jumpToRecipeEditor(a, b);
+      });
+    });
   }
 
   private async refreshVerifyStats(): Promise<void> {
@@ -805,9 +1233,10 @@ class AdminStandaloneApp {
         <div class="flavor-bar">
           <span style="font-size:12px;color:var(--ink-muted);">四字风味文本：</span>
           <span id="char-flavor-display" class="flavor-display">${escapeHtml(info.flavor || "（尚无风味）")}</span>
+          ${info.flavorIsPreset ? `<span class="badge badge-preset">预置·未解锁</span>` : ""}
           <input id="char-flavor-input" class="input" style="width:130px;height:30px;" maxlength="8" placeholder="输入四字风味" value="${escapeHtml(info.flavor)}" />
-          <button id="char-flavor-save-btn" class="btn btn-sm btn-jade" type="button" title="写入上方勾选的全部目标后端（仅对已全服解锁该字的后端生效）">保存风味</button>
-          <button id="char-flavor-ai-btn" class="btn btn-sm" type="button">${info.discovered ? "AI 重写并保存" : "AI 试写风味"}</button>
+          <button id="char-flavor-save-btn" class="btn btn-sm btn-jade" type="button" title="写入上方勾选的全部目标后端（未解锁字存入隐藏预置表，不影响全服始制）">保存风味</button>
+          <button id="char-flavor-ai-btn" class="btn btn-sm" type="button">${info.discovered ? "AI 重写并保存" : "AI 预写并保存"}</button>
           <span id="char-flavor-msg" class="feedback" style="min-height:auto;"></span>
         </div>
       </div>
@@ -1259,14 +1688,15 @@ class AdminStandaloneApp {
         if (input) input.value = resolvedFlavor;
         if (firstRes.discovered) {
           summaryParts.push(`${firstTarget.label}：已更新为「${resolvedFlavor}」`);
-          if (firstTarget.baseUrl === this.primaryBaseUrl) {
-            if (display) display.textContent = resolvedFlavor;
-            if (this.currentCharInfo && this.currentCharInfo.char === char) {
-              this.currentCharInfo.flavor = resolvedFlavor;
-            }
-          }
         } else {
-          summaryParts.push(`${firstTarget.label}：AI 试写「${resolvedFlavor}」（未全服发现，未写库）`);
+          summaryParts.push(`${firstTarget.label}：已预置风味「${resolvedFlavor}」（未提前解锁）`);
+        }
+        if (firstTarget.baseUrl === this.primaryBaseUrl) {
+          if (display) display.textContent = resolvedFlavor;
+          if (this.currentCharInfo && this.currentCharInfo.char === char) {
+            this.currentCharInfo.flavor = resolvedFlavor;
+            this.currentCharInfo.flavorIsPreset = !firstRes.discovered;
+          }
         }
 
         if (targets.length > 1 && resolvedFlavor) {
@@ -1283,11 +1713,16 @@ class AdminStandaloneApp {
             const r = restResults[i];
             const t = rest[i];
             if (r.status === "fulfilled") {
-              summaryParts.push(`${t.label}：已同步为「${r.value.flavor}」`);
+              summaryParts.push(
+                r.value.discovered
+                  ? `${t.label}：已同步为「${r.value.flavor}」`
+                  : `${t.label}：已预置风味「${r.value.flavor}」（未提前解锁）`
+              );
               if (t.baseUrl === this.primaryBaseUrl) {
                 if (display) display.textContent = r.value.flavor;
                 if (this.currentCharInfo && this.currentCharInfo.char === char) {
                   this.currentCharInfo.flavor = r.value.flavor;
+                  this.currentCharInfo.flavorIsPreset = !r.value.discovered;
                 }
               }
             } else {
@@ -1316,9 +1751,14 @@ class AdminStandaloneApp {
               if (display) display.textContent = resolvedFlavor;
               if (this.currentCharInfo && this.currentCharInfo.char === char) {
                 this.currentCharInfo.flavor = resolvedFlavor;
+                this.currentCharInfo.flavorIsPreset = !r.value.discovered;
               }
             }
-            summaryParts.push(`${t.label}：已更新为「${resolvedFlavor}」`);
+            summaryParts.push(
+              r.value.discovered
+                ? `${t.label}：已更新为「${resolvedFlavor}」`
+                : `${t.label}：已预置风味「${resolvedFlavor}」（未提前解锁）`
+            );
           } else {
             anyFailed = true;
             const errText = r.reason instanceof Error ? r.reason.message : "失败";
@@ -1799,8 +2239,8 @@ class AdminStandaloneApp {
         flavor: data.flavor || data.existingFlavor,
       });
       const hint = data.existingFlavor
-        ? `（库中原有风味「${data.existingFlavor}」，勾选「强制覆盖」才会替换）`
-        : "（该字尚未全服发现，覆写写入隐藏表时不会提前写入风味，待首位玩家首得时自动生成）";
+        ? `（库中已有风味「${data.existingFlavor}」，勾选「强制覆盖」才会替换）`
+        : "（该字尚未全服发现，覆写时风味将存入隐藏预置表，待首位玩家首得时直接启用）";
       this.setRecipeFeedback(`AI 代写完成${hint}。`);
     } catch (err) {
       this.setRecipeFeedback(err instanceof Error ? err.message : "代写失败。", true);

@@ -168,6 +168,7 @@ export interface AdminCharInfoResponse {
   isStarter: boolean;
   discovered: boolean;
   flavor: string;
+  flavorIsPreset?: boolean;
   firstPairKey: string | null;
   discoveredAt: number | null;
   reachable: boolean;
@@ -190,6 +191,7 @@ export interface AdminFlavorUpdateResponse {
   char: string;
   flavor: string;
   discovered: boolean;
+  preset?: boolean;
 }
 
 export interface AdminReverseCandidate {
@@ -209,4 +211,54 @@ export interface AdminReverseRerollResponse {
   candidates: AdminReverseCandidate[];
   filteredCount: number;
   existingPairKeys: string[];
+}
+
+export interface AdminMonitorDiscoveryItem {
+  char: string;
+  level: 1 | 2 | 3 | null;
+  tongyongIndex: number | null;
+  firstPairKey: string | null;
+  flavor: string;
+  reason: string;
+  model: string;
+  discoveredAt: number;
+}
+
+export interface AdminMonitorRecipeItem {
+  pairKey: string;
+  a: string;
+  b: string;
+  result: string | null;
+  reason: string;
+  model: string;
+  createdAt: number;
+}
+
+export interface AdminMonitorDailyUsageItem {
+  day: string;
+  llmCalls: number;
+  updatedAt: number;
+}
+
+export interface AdminMonitorResponse {
+  serverTime: number;
+  todayKey: string;
+  totalPool: number;
+  totalDiscovered: number;
+  totalRecipes: number;
+  totalNullRecipes: number;
+  totalPresets: number;
+  totalPresetFlavors: number;
+  todayDiscovered: number;
+  todayRecipes: number;
+  todayLlmCalls: number;
+  dailyLlmCap: number;
+  levelCounts: {
+    l1: number;
+    l2: number;
+    l3: number;
+  };
+  recentDiscoveries: AdminMonitorDiscoveryItem[];
+  recentRecipes: AdminMonitorRecipeItem[];
+  dailyUsageHistory: AdminMonitorDailyUsageItem[];
 }

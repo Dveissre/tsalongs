@@ -5,6 +5,7 @@ import type {
   AdminDraftResponse,
   AdminFlavorUpdateResponse,
   AdminLookupResponse,
+  AdminMonitorResponse,
   AdminOverrideResponse,
   AdminRerollResponse,
   AdminReverseRerollResponse,
@@ -56,10 +57,12 @@ function createMockD1() {
       source: string;
     }
   >();
+  const presetFlavors = new Map<string, { char: string; flavor: string; updated_at: number }>();
 
   const db = {
     recipes,
     presetRecipes,
+    presetFlavors,
     discovered,
     dailyUsage,
     ipLimits,
@@ -83,8 +86,31 @@ function createMockD1() {
             }
             return { cnt } as T;
           }
+          if (sql.includes("COUNT(*) AS cnt FROM discovered_chars WHERE discovered_at >=")) {
+            const threshold = Number(bound[0]);
+            let cnt = 0;
+            for (const row of discovered.values()) {
+              if (row.discovered_at >= threshold) cnt += 1;
+            }
+            return { cnt } as T;
+          }
           if (sql.includes("COUNT(*) AS cnt FROM discovered_chars")) {
             return { cnt: discovered.size } as T;
+          }
+          if (sql.includes("COUNT(*) AS cnt FROM recipes WHERE result_char IS NULL")) {
+            let cnt = 0;
+            for (const row of recipes.values()) {
+              if (row.result_char === null) cnt += 1;
+            }
+            return { cnt } as T;
+          }
+          if (sql.includes("COUNT(*) AS cnt FROM recipes WHERE created_at >=")) {
+            const threshold = Number(bound[0]);
+            let cnt = 0;
+            for (const row of recipes.values()) {
+              if (row.created_at >= threshold) cnt += 1;
+            }
+            return { cnt } as T;
           }
           if (sql.includes("COUNT(*) AS cnt FROM recipes")) {
             return { cnt: recipes.size } as T;
@@ -92,9 +118,16 @@ function createMockD1() {
           if (sql.includes("COUNT(*) AS cnt FROM preset_recipes")) {
             return { cnt: presetRecipes.size } as T;
           }
+          if (sql.includes("COUNT(*) AS cnt FROM preset_flavors")) {
+            return { cnt: presetFlavors.size } as T;
+          }
           if (sql.includes("FROM daily_usage WHERE day = ?")) {
             const row = dailyUsage.get(String(bound[0]));
             return (row ? { llm_calls: row.llm_calls } : null) as T;
+          }
+          if (sql.includes("SELECT flavor FROM preset_flavors WHERE char = ?")) {
+            const row = presetFlavors.get(String(bound[0]));
+            return (row ? { flavor: row.flavor } : null) as T;
           }
           if (sql.includes("SELECT flavor FROM discovered_chars WHERE char = ?")) {
             const row = discovered.get(String(bound[0]));
@@ -119,6 +152,41 @@ function createMockD1() {
           throw new Error(`Unhandled mock D1 first SQL: ${sql}`);
         },
         async all<T>() {
+          if (sql.trim() === "SELECT char FROM discovered_chars") {
+            const rows = Array.from(discovered.keys()).map((char) => ({ char }));
+            return { results: rows as unknown as T[] };
+          }
+          if (sql.includes("FROM discovered_chars d LEFT JOIN recipes r")) {
+            const limit = Number(bound[0] ?? 50);
+            const rows = Array.from(discovered.values())
+              .filter((d) => d.discovered_at > 0)
+              .sort((a, b) => b.discovered_at - a.discovered_at)
+              .slice(0, limit)
+              .map((d) => {
+                const rec = d.first_pair_key ? recipes.get(d.first_pair_key) : undefined;
+                return {
+                  char: d.char,
+                  first_pair_key: d.first_pair_key,
+                  flavor: d.flavor,
+                  discovered_at: d.discovered_at,
+                  reason: rec?.reason ?? null,
+                  model: rec?.model ?? null,
+                };
+              });
+            return { results: rows as unknown as T[] };
+          }
+          if (sql.includes("FROM recipes ORDER BY created_at DESC LIMIT 30")) {
+            const rows = Array.from(recipes.values())
+              .sort((a, b) => b.created_at - a.created_at)
+              .slice(0, 30);
+            return { results: rows as unknown as T[] };
+          }
+          if (sql.includes("FROM daily_usage ORDER BY day DESC LIMIT 7")) {
+            const rows = Array.from(dailyUsage.values())
+              .sort((a, b) => b.day.localeCompare(a.day))
+              .slice(0, 7);
+            return { results: rows as unknown as T[] };
+          }
           if (sql.includes("SELECT char, flavor FROM discovered_chars WHERE char IN")) {
             const rows = (bound as string[])
               .map((ch) => discovered.get(ch))
@@ -216,6 +284,18 @@ function createMockD1() {
             const deleted = presetRecipes.delete(String(bound[0]));
             return { meta: { changes: deleted ? 1 : 0 } };
           }
+          if (sql.startsWith("CREATE TABLE IF NOT EXISTS preset_flavors")) {
+            return { meta: { changes: 0 } };
+          }
+          if (sql.startsWith("INSERT INTO preset_flavors")) {
+            const [char, flavor, updated_at] = bound as [string, string, number];
+            presetFlavors.set(char, { char, flavor, updated_at });
+            return { meta: { changes: 1 } };
+          }
+          if (sql.startsWith("DELETE FROM preset_flavors WHERE char = ?")) {
+            const deleted = presetFlavors.delete(String(bound[0]));
+            return { meta: { changes: deleted ? 1 : 0 } };
+          }
           if (sql.startsWith("INSERT OR IGNORE INTO recipes")) {
             const [pair_key, char_a, char_b, result_char, reason, model, created_at] = bound as [
               string,
@@ -256,6 +336,7 @@ function createMockD1() {
   return db as unknown as D1Database & {
     recipes: typeof recipes;
     presetRecipes: typeof presetRecipes;
+    presetFlavors: typeof presetFlavors;
     discovered: typeof discovered;
     dailyUsage: typeof dailyUsage;
     ipLimits: typeof ipLimits;
@@ -1002,19 +1083,80 @@ describe("Worker API integration", () => {
     expect(upd.flavor).toBe("上善若水");
     expect(db.discovered.get("水")?.flavor).toBe("上善若水");
 
-    // Manual write on undiscovered char is rejected to preserve First Discovery integrity
-    const blockRes = await handleWorkerRequest(
+    // Manual pre-write on undiscovered char stores into hidden preset_flavors without unlocking discovered_chars
+    const presetRes = await handleWorkerRequest(
       new Request("https://api.example.com/api/admin/flavor", {
         method: "POST",
         headers: adminHeaders,
-        body: JSON.stringify({ char: "人", flavor: "万物之灵" }),
+        body: JSON.stringify({ char: "汽", flavor: "云起腾烟" }),
       }),
       env
     );
-    expect(blockRes.status).toBe(400);
-    expect(db.discovered.has("人")).toBe(false);
+    expect(presetRes.status).toBe(200);
+    const presetBody = (await presetRes.json()) as AdminFlavorUpdateResponse;
+    expect(presetBody.flavor).toBe("云起腾烟");
+    expect(presetBody.discovered).toBe(false);
+    expect(presetBody.preset).toBe(true);
+    expect(db.discovered.has("汽")).toBe(false);
+    expect(db.presetFlavors.get("汽")?.flavor).toBe("云起腾烟");
 
-    // AI preview on undiscovered char succeeds without inserting into discovered_chars
+    // Admin char lookup reflects pre-authored flavor with flavorIsPreset = true
+    const infoRes = await handleWorkerRequest(
+      new Request("https://api.example.com/api/admin/char", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ char: "汽" }),
+      }),
+      env
+    );
+    expect(infoRes.status).toBe(200);
+    const infoBody = (await infoRes.json()) as AdminCharInfoResponse;
+    expect(infoBody.discovered).toBe(false);
+    expect(infoBody.flavor).toBe("云起腾烟");
+    expect(infoBody.flavorIsPreset).toBe(true);
+
+    // First real player crafts 水+火->汽: gets authentic First Discovery (始制) + preset flavor with ZERO flavor LLM call!
+    db.presetRecipes.set("水|火", {
+      pair_key: "水|火",
+      char_a: "水",
+      char_b: "火",
+      result_char: "汽",
+      reason: "水遇火化汽",
+      source: "admin",
+    });
+    const sessionRes = await handleWorkerRequest(
+      new Request("https://api.example.com/api/session", {
+        method: "POST",
+        headers: { Origin: "https://dveissre.github.io", "Content-Type": "application/json" },
+        body: JSON.stringify({ turnstileToken: "ok" }),
+      }),
+      env,
+      { verifyTurnstile: vi.fn(async () => true) }
+    );
+    const { token } = (await sessionRes.json()) as SessionResponse;
+    const generateFlavorSpy = vi.fn(async () => "不应调用");
+    const craftRes = await handleWorkerRequest(
+      new Request("https://api.example.com/api/craft", {
+        method: "POST",
+        headers: {
+          Origin: "https://dveissre.github.io",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ a: "水", b: "火" }),
+      }),
+      env,
+      { generateFlavor: generateFlavorSpy }
+    );
+    expect(craftRes.status).toBe(200);
+    const craftBody = (await craftRes.json()) as CraftResponse;
+    expect(craftBody.isFirstDiscovery).toBe(true);
+    expect(craftBody.flavor).toBe("云起腾烟");
+    expect(generateFlavorSpy).not.toHaveBeenCalled();
+    expect(db.discovered.get("汽")?.flavor).toBe("云起腾烟");
+    expect(db.presetFlavors.has("汽")).toBe(false);
+
+    // AI regenerate on another undiscovered char also persists into preset_flavors without unlocking
     const aiRes = await handleWorkerRequest(
       new Request("https://api.example.com/api/admin/flavor", {
         method: "POST",
@@ -1028,7 +1170,9 @@ describe("Worker API integration", () => {
     const aiBody = (await aiRes.json()) as AdminFlavorUpdateResponse;
     expect(aiBody.flavor).toBe("天地灵长");
     expect(aiBody.discovered).toBe(false);
+    expect(aiBody.preset).toBe(true);
     expect(db.discovered.has("人")).toBe(false);
+    expect(db.presetFlavors.get("人")?.flavor).toBe("天地灵长");
   });
 
   it("reverse-rerolls a target char while strictly filtering occupied pairs and cyclic ingredients", async () => {
@@ -1167,5 +1311,70 @@ describe("Worker API integration", () => {
       金: "金曰从革",
       汽: "蒸云化雨",
     });
+  });
+
+  it("serves real-time global progress and recent discoveries via /api/admin/monitor", async () => {
+    const db = createMockD1();
+    const now = Date.UTC(2026, 11, 11, 4, 0, 0);
+    db.discovered.set("汽", { char: "汽", first_pair_key: "水|火", flavor: "蒸云化雨", discovered_at: now - 5000 });
+    db.discovered.set("熔", { char: "熔", first_pair_key: "火|金", flavor: "百炼成流", discovered_at: now - 1000 });
+    db.recipes.set("水|火", {
+      pair_key: "水|火",
+      char_a: "水",
+      char_b: "火",
+      result_char: "汽",
+      reason: "水遇烈火化汽",
+      model: "preset:seed",
+      created_at: now - 5000,
+    });
+    db.recipes.set("火|金", {
+      pair_key: "火|金",
+      char_a: "火",
+      char_b: "金",
+      result_char: "熔",
+      reason: "烈火熔炼金属",
+      model: "deepseek-flash",
+      created_at: now - 1000,
+    });
+    db.recipes.set("土|木", {
+      pair_key: "土|木",
+      char_a: "土",
+      char_b: "木",
+      result_char: null,
+      reason: "",
+      model: "deepseek-flash",
+      created_at: now - 500,
+    });
+    db.presetFlavors.set("人", { char: "人", flavor: "天地灵长", updated_at: now });
+    db.dailyUsage.set("2026-12-11", { day: "2026-12-11", llm_calls: 42, updated_at: now });
+
+    const env = makeEnv(db, { ADMIN_SECRET: "adm-mon" });
+    const res = await handleWorkerRequest(
+      new Request("https://api.example.com/api/admin/monitor", {
+        method: "POST",
+        headers: {
+          Origin: "https://dveissre.github.io",
+          "Content-Type": "application/json",
+          "X-Admin-Key": "adm-mon",
+        },
+        body: JSON.stringify({ limit: 10 }),
+      }),
+      env,
+      { now: () => now }
+    );
+    expect(res.status).toBe(200);
+    const mon = (await res.json()) as AdminMonitorResponse;
+    expect(mon.totalDiscovered).toBe(7);
+    expect(mon.totalRecipes).toBe(3);
+    expect(mon.totalNullRecipes).toBe(1);
+    expect(mon.totalPresetFlavors).toBe(1);
+    expect(mon.todayDiscovered).toBe(2);
+    expect(mon.todayRecipes).toBe(3);
+    expect(mon.todayLlmCalls).toBe(42);
+    expect(mon.levelCounts.l1).toBe(7);
+    expect(mon.recentDiscoveries.map((d) => d.char)).toEqual(["熔", "汽"]);
+    expect(mon.recentDiscoveries[0]?.reason).toBe("烈火熔炼金属");
+    expect(mon.recentRecipes[0]?.result).toBeNull();
+    expect(mon.dailyUsageHistory[0]?.llmCalls).toBe(42);
   });
 });
