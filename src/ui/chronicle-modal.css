@@ -460,6 +460,12 @@
   color: var(--ink-primary);
 }
 
+.chronicle-inspector-hint {
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
 .chronicle-inspector-time {
   font-size: 11px;
   color: var(--ink-muted);

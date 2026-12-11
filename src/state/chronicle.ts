@@ -44,6 +44,7 @@ export interface ChronicleMilestoneDef {
   title: string;
   glyph: string;
   description: string;
+  unlockHint?: string;
   isSecret?: boolean;
   bowuKind?: BowuDetailKind;
   bowuGroups?: readonly BowuGroupSpec[];
@@ -378,6 +379,7 @@ export const CHRONICLE_MILESTONES: readonly ChronicleMilestoneDef[] = [
     title: "中和",
     glyph: "盐",
     description: "「其实还有水。」",
+    unlockHint: "以「酸」与「碱」合成「盐」",
     isSecret: true,
   },
   {
@@ -386,6 +388,7 @@ export const CHRONICLE_MILESTONES: readonly ChronicleMilestoneDef[] = [
     title: "辨谜",
     glyph: "辞",
     description: "「乃觉三十里。」",
+    unlockHint: "集齐「黄+绢→绝」「幼+妇→妙」「外+孙→好」「齑+臼→辞」四则配方",
     isSecret: true,
   },
   {
@@ -394,6 +397,7 @@ export const CHRONICLE_MILESTONES: readonly ChronicleMilestoneDef[] = [
     title: "多舛",
     glyph: "舛",
     description: "「不是你的错！」",
+    unlockHint: "累计发现 10 组无法合成的组合",
     isSecret: true,
   },
   {
@@ -402,6 +406,7 @@ export const CHRONICLE_MILESTONES: readonly ChronicleMilestoneDef[] = [
     title: "归真",
     glyph: "真",
     description: "「又见面了吗？」",
+    unlockHint: "通过合成重新得到任意一个五行本元字",
     isSecret: true,
   },
   {
@@ -410,6 +415,7 @@ export const CHRONICLE_MILESTONES: readonly ChronicleMilestoneDef[] = [
     title: "你我",
     glyph: "诵",
     description: "「我，与我们。」",
+    unlockHint: "集齐「仓」「颉」「沮」「诵」四字",
     isSecret: true,
   },
   {
@@ -418,6 +424,7 @@ export const CHRONICLE_MILESTONES: readonly ChronicleMilestoneDef[] = [
     title: "问好",
     glyph: "嗨",
     description: "「？？？？？？」",
+    unlockHint: "以「复」与「令」合成「嗨」",
     isSecret: true,
   },
 ] as const;

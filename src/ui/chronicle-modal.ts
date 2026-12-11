@@ -167,6 +167,11 @@ export function renderChronicleModal(
             ${timeText ? `<span class="chronicle-inspector-time">录于 ${escapeHtml(timeText)}</span>` : ""}
           </div>
           <div class="chronicle-inspector-desc${st.def.isSecret ? " is-secret-quote" : ""}">${escapeHtml(st.def.description)}</div>
+          ${
+            st.unlocked && st.def.unlockHint
+              ? `<div class="chronicle-inspector-hint">达成方式：${escapeHtml(st.def.unlockHint)}</div>`
+              : ""
+          }
         </div>
       </div>
       ${

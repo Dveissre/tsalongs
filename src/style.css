@@ -687,12 +687,30 @@ textarea {
 }
 
 .sidebar-foot {
-  padding: 8px 12px;
+  padding: 6px 12px;
   border-top: 1px solid var(--line-subtle);
   font-size: 11px;
   color: var(--ink-muted);
   display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 8px;
+}
+
+.sidebar-foot-btn {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--line-subtle);
+  background: var(--tile-bg);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.sidebar-foot-btn:hover {
+  border-color: var(--ink-primary);
+  color: var(--ink-primary);
 }
 
 .turnstile-host {
@@ -1289,6 +1307,45 @@ textarea {
   gap: 6px;
 }
 
+.detail-bookmark-btn {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-paper);
+  color: var(--ink-muted);
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.detail-bookmark-btn:hover {
+  border-color: var(--ink-primary);
+  color: var(--ink-primary);
+}
+
+.detail-bookmark-btn.is-bookmarked {
+  border-color: var(--accent-cinnabar);
+  color: var(--accent-cinnabar);
+}
+
+.detail-bookmark-btn svg {
+  display: block;
+}
+
+.detail-bookmark-btn path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linejoin: miter;
+}
+
+.detail-bookmark-btn.is-bookmarked path {
+  fill: currentColor;
+}
+
 .detail-pill {
   display: inline-flex;
   align-items: center;
@@ -1534,6 +1591,12 @@ textarea {
   flex-direction: column;
   gap: 10px;
   margin-top: 14px;
+}
+
+.save-hint {
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.45;
 }
 
 .save-textarea {

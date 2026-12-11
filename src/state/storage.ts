@@ -36,6 +36,7 @@ export interface LocalSaveState {
   version: typeof SAVE_SCHEMA_VERSION;
   discovered: string[];
   firstDiscoveries: string[];
+  bookmarks: string[];
   unreadChars: string[];
   failedPairs: string[];
   flavors: Record<string, string>;
@@ -51,6 +52,7 @@ export function createInitialSaveState(now = Date.now()): LocalSaveState {
     version: SAVE_SCHEMA_VERSION,
     discovered: [...STARTER_CHARS],
     firstDiscoveries: [],
+    bookmarks: [],
     unreadChars: [],
     failedPairs: [],
     flavors: { ...STARTER_FLAVORS },
@@ -163,6 +165,23 @@ export function markAllMilestonesRead(
   };
 }
 
+export function toggleBookmark(
+  state: LocalSaveState,
+  char: string,
+  now = Date.now()
+): LocalSaveState {
+  if (!state.discovered.includes(char)) return state;
+  const exists = state.bookmarks.includes(char);
+  const bookmarks = exists
+    ? state.bookmarks.filter((c) => c !== char)
+    : [...state.bookmarks, char];
+  return {
+    ...state,
+    bookmarks,
+    updatedAt: now,
+  };
+}
+
 export function hasExploredPair(
   state: LocalSaveState,
   a: string,
@@ -227,6 +246,15 @@ export function parseSaveJson(raw: string): LocalSaveState | null {
       for (const item of parsed.firstDiscoveries) {
         if (typeof item === "string" && discoveredSet.has(item)) {
           firstSet.add(item);
+        }
+      }
+    }
+
+    const bookmarkSet = new Set<string>();
+    if (Array.isArray(parsed.bookmarks)) {
+      for (const item of parsed.bookmarks) {
+        if (typeof item === "string" && discoveredSet.has(item)) {
+          bookmarkSet.add(item);
         }
       }
     }
@@ -322,6 +350,7 @@ export function parseSaveJson(raw: string): LocalSaveState | null {
       version: SAVE_SCHEMA_VERSION,
       discovered: Array.from(discoveredSet),
       firstDiscoveries: Array.from(firstSet),
+      bookmarks: Array.from(bookmarkSet),
       unreadChars: Array.from(unreadSet),
       failedPairs: Array.from(failedSet),
       flavors,
@@ -339,10 +368,132 @@ export function parseSaveJson(raw: string): LocalSaveState | null {
   }
 }
 
+const SAVE_CODE_PREFIX = "TSAL1.";
+const SAVE_CODE_KEY = new TextEncoder().encode("Tsalongs::Cangjie::JuSong::2026::v1");
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, i + chunkSize);
+    for (let j = 0; j < sub.length; j += 1) {
+      binary += String.fromCharCode(sub[j]);
+    }
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64UrlToBytes(input: string): Uint8Array | null {
+  try {
+    const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
+    const pad = (4 - (normalized.length % 4)) % 4;
+    const binary = atob(normalized + "=".repeat(pad));
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function computeSaveTag(bytes: Uint8Array): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < SAVE_CODE_KEY.length; i += 1) {
+    h1 ^= SAVE_CODE_KEY[i];
+    h1 = Math.imul(h1, 0x01000193);
+  }
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i];
+    h1 ^= b;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= (b + ((i * 31) & 0xff)) & 0xff;
+    h2 = Math.imul(h2, 0x85ebca6b);
+    h2 ^= h2 >>> 13;
+  }
+  const part1 = (h1 >>> 0).toString(16).padStart(8, "0");
+  const part2 = (h2 >>> 0).toString(16).padStart(8, "0");
+  return `${part1}${part2}`;
+}
+
+function applyStreamCipher(data: Uint8Array, nonce: Uint8Array): Uint8Array {
+  const out = new Uint8Array(data.length);
+  let state =
+    ((nonce[0] << 24) | (nonce[1] << 16) | (nonce[2] << 8) | nonce[3]) ^ 0x6d2b79f5;
+  for (let i = 0; i < data.length; i += 1) {
+    state = (Math.imul(state ^ (state >>> 15), 1 | state) + 0x9e3779b9) | 0;
+    const keyByte = SAVE_CODE_KEY[i % SAVE_CODE_KEY.length];
+    const mask = ((state >>> 16) ^ (state & 0xff) ^ keyByte ^ ((i * 131) & 0xff)) & 0xff;
+    out[i] = data[i] ^ mask;
+  }
+  return out;
+}
+
+/**
+ * Exports an obfuscated, integrity-checked save code (`TSAL1.<payload>.<tag>`).
+ * Uses a 4-byte nonce + keyed PRNG XOR stream + 64-bit integrity tag so casual
+ * text editing is prevented while staying fast and synchronous.
+ */
+export function exportSaveCode(state: LocalSaveState): string {
+  const plainBytes = new TextEncoder().encode(JSON.stringify(state));
+  const nonce = new Uint8Array(4);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(nonce);
+  } else {
+    const seed = (state.updatedAt ^ (plainBytes.length * 2654435761)) >>> 0;
+    nonce[0] = (seed >>> 24) & 0xff;
+    nonce[1] = (seed >>> 16) & 0xff;
+    nonce[2] = (seed >>> 8) & 0xff;
+    nonce[3] = seed & 0xff;
+  }
+  const cipher = applyStreamCipher(plainBytes, nonce);
+  const packed = new Uint8Array(4 + cipher.length);
+  packed.set(nonce, 0);
+  packed.set(cipher, 4);
+  const tag = computeSaveTag(packed);
+  return `${SAVE_CODE_PREFIX}${bytesToBase64Url(packed)}.${tag}`;
+}
+
+/**
+ * Parses either the new encrypted `TSAL1.` save code OR legacy plaintext JSON saves,
+ * ensuring 100% backward compatibility for existing players.
+ */
+export function parseSaveInput(raw: string): LocalSaveState | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith(SAVE_CODE_PREFIX)) {
+    const rest = trimmed.slice(SAVE_CODE_PREFIX.length).replace(/\s+/g, "");
+    const dotIdx = rest.lastIndexOf(".");
+    if (dotIdx <= 0) return null;
+    const payloadStr = rest.slice(0, dotIdx);
+    const providedTag = rest.slice(dotIdx + 1).toLowerCase();
+    if (!/^[0-9a-f]{16}$/.test(providedTag)) return null;
+
+    const packed = base64UrlToBytes(payloadStr);
+    if (!packed || packed.length <= 4) return null;
+    if (computeSaveTag(packed) !== providedTag) return null;
+
+    const nonce = packed.subarray(0, 4);
+    const cipher = packed.subarray(4);
+    const plainBytes = applyStreamCipher(cipher, nonce);
+    try {
+      const jsonText = new TextDecoder("utf-8", { fatal: true }).decode(plainBytes);
+      return parseSaveJson(jsonText);
+    } catch {
+      return null;
+    }
+  }
+
+  return parseSaveJson(trimmed);
+}
+
 export function loadLocalSave(storage: Pick<Storage, "getItem"> = localStorage): LocalSaveState {
   const raw = storage.getItem(SAVE_STORAGE_KEY);
   if (!raw) return createInitialSaveState();
-  return parseSaveJson(raw) ?? createInitialSaveState();
+  return parseSaveInput(raw) ?? createInitialSaveState();
 }
 
 export function persistLocalSave(

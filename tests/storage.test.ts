@@ -2,13 +2,16 @@ import { describe, expect, it } from "vitest";
 import {
   STARTER_FLAVORS,
   createInitialSaveState,
+  exportSaveCode,
   exportSaveJson,
   hasExploredPair,
   markCharRead,
   mergeSyncedFlavors,
+  parseSaveInput,
   parseSaveJson,
   recordDiscovery,
   recordFailedPair,
+  toggleBookmark,
 } from "../src/state/storage";
 
 describe("local storage state", () => {
@@ -90,5 +93,38 @@ describe("local storage state", () => {
     expect(synced.changed).toBe(true);
     expect(synced.state.flavors["木"]).toBe("新木风味");
     expect(synced.state.flavors["未"]).toBeUndefined();
+  });
+
+  it("toggles bookmarks and roundtrips encrypted TSAL1 save codes while rejecting tampering and supporting legacy JSON", () => {
+    let state = createInitialSaveState(1000);
+    state = recordDiscovery(
+      state,
+      { a: "水", b: "火", result: "汽", reason: "水火生汽", isFirstDiscovery: true },
+      2000
+    );
+    state = toggleBookmark(state, "汽", 2100);
+    state = toggleBookmark(state, "金", 2200);
+    expect(state.bookmarks).toEqual(["汽", "金"]);
+    state = toggleBookmark(state, "金", 2300);
+    expect(state.bookmarks).toEqual(["汽"]);
+
+    const code = exportSaveCode(state);
+    expect(code.startsWith("TSAL1.")).toBe(true);
+    expect(code).not.toContain("汽");
+
+    const decoded = parseSaveInput(code);
+    expect(decoded).not.toBeNull();
+    expect(decoded?.bookmarks).toEqual(["汽"]);
+    expect(decoded?.discovered).toContain("汽");
+
+    // Flipping a single character in payload breaks integrity tag
+    const parts = code.split(".");
+    const tamperedChar = parts[1][0] === "A" ? "B" : "A";
+    const tampered = `${parts[0]}.${tamperedChar}${parts[1].slice(1)}.${parts[2]}`;
+    expect(parseSaveInput(tampered)).toBeNull();
+
+    // Legacy plaintext JSON still imports cleanly
+    const legacy = parseSaveInput(exportSaveJson(state));
+    expect(legacy?.bookmarks).toEqual(["汽"]);
   });
 });

@@ -284,7 +284,7 @@ async function handleStats(
   now: number
 ): Promise<Response> {
   const day = getTodayKey(now);
-  const dailyCap = parsePositiveInt(env.DAILY_LLM_CAP, 3000);
+  const dailyCap = parsePositiveInt(env.DAILY_LLM_CAP, 6000);
 
   const [discoveredRow, recipesRow, usageRow, starterRows] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM discovered_chars").first<{ cnt: number }>(),
@@ -649,7 +649,7 @@ async function handleCraft(
     return errorResponse("新配方探索过于频繁，请稍后再试。", "IP_RATE_LIMITED", 429, allowOrigin);
   }
 
-  const dailyCap = parsePositiveInt(env.DAILY_LLM_CAP, 3000);
+  const dailyCap = parsePositiveInt(env.DAILY_LLM_CAP, 6000);
   const day = getTodayKey(now);
   const withinDailyCap = await tryConsumeDailyLlmQuota(env.DB, day, dailyCap, now);
   if (!withinDailyCap) {
@@ -1438,7 +1438,7 @@ async function handleAdminMonitor(
   const now = deps.now();
   const todayKey = getTodayKey(now);
   const todayStartMs = getTodayStartMs(now);
-  const dailyLlmCap = parsePositiveInt(env.DAILY_LLM_CAP, 3000);
+  const dailyLlmCap = parsePositiveInt(env.DAILY_LLM_CAP, 6000);
 
   const [
     allDiscoveredRows,

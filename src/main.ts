@@ -23,21 +23,23 @@ import {
 } from "./state/sort.ts";
 import {
   createInitialSaveState,
-  exportSaveJson,
+  exportSaveCode,
   getRecipesForChar,
   hasExploredPair,
   loadLocalSave,
   markAllMilestonesRead,
   markCharRead,
   mergeSyncedFlavors,
-  parseSaveJson,
+  parseSaveInput,
   persistLocalSave,
   recordDiscovery,
   recordFailedPair,
+  toggleBookmark,
   type LocalSaveState,
 } from "./state/storage.ts";
 import { CanvasBackdropFx, type RippleKind } from "./ui/canvas-fx.ts";
 import { renderChronicleModal } from "./ui/chronicle-modal.ts";
+import { renderStatsModal } from "./ui/stats-modal.ts";
 import {
   computePlayerLineage,
   loadSavedTreeBoardHeight,
@@ -99,7 +101,7 @@ let nextTileId = 1;
 let topZ = 10;
 let canvasTiles: CanvasTile[] = [];
 let backdropFx: CanvasBackdropFx | null = null;
-let filterMode: "all" | "first" = "all";
+let filterMode: "all" | "first" | "bookmark" = "all";
 let statsView: "world" | "personal" =
   localStorage.getItem(STATS_VIEW_STORAGE_KEY) === "personal" ? "personal" : "world";
 const savedSortRaw = localStorage.getItem(SORT_MODE_STORAGE_KEY) ?? "latest";
@@ -326,9 +328,11 @@ function renderSidebar(): void {
   if (!grid) return;
 
   const firstSet = new Set(save.firstDiscoveries);
+  const bookmarkSet = new Set(save.bookmarks);
   const unreadSet = new Set(save.unreadChars);
   const filtered = save.discovered.filter((ch) => {
     if (filterMode === "first" && !firstSet.has(ch)) return false;
+    if (filterMode === "bookmark" && !bookmarkSet.has(ch)) return false;
     return matchesCharQuery(pinyinDict, ch, searchQuery);
   });
   const list = sortDiscoveredChars(filtered, sortMode, pinyinDict);
@@ -936,6 +940,18 @@ function openCharDetail(
                 <span class="detail-pill is-index">#${tyNumber}</span>
                 <span class="detail-pill ${levelClass}">${levelText}</span>
                 ${depthBadge}
+                <button
+                  id="detail-bookmark-btn"
+                  class="detail-bookmark-btn${save.bookmarks.includes(char) ? " is-bookmarked" : ""}"
+                  type="button"
+                  title="${save.bookmarks.includes(char) ? "取消书签" : "收藏书签"}"
+                  aria-label="${save.bookmarks.includes(char) ? "取消书签" : "收藏书签"}"
+                  aria-pressed="${save.bookmarks.includes(char) ? "true" : "false"}"
+                >
+                  <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M3.5 2h9v12L8 10.8 3.5 14V2Z" />
+                  </svg>
+                </button>
                 ${adminVisible ? `<button class="recipe-edit-btn" type="button" data-admin-char="${char}">后台查树</button>` : ""}
               </div>
             </div>
@@ -1076,6 +1092,18 @@ function openCharDetail(
     }
   });
 
+  body.querySelector<HTMLButtonElement>("#detail-bookmark-btn")?.addEventListener("click", (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    save = toggleBookmark(save, char);
+    persistLocalSave(save);
+    const active = save.bookmarks.includes(char);
+    btn.classList.toggle("is-bookmarked", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+    btn.title = active ? "取消书签" : "收藏书签";
+    btn.setAttribute("aria-label", btn.title);
+    renderSidebar();
+  });
+
   body.querySelector<HTMLButtonElement>("#detail-tree-toggle")?.addEventListener("click", () => {
     setTreeOpen(!detailTreeOpen);
   });
@@ -1117,7 +1145,24 @@ function openSaveModal(): void {
   const modal = document.querySelector<HTMLDivElement>("#save-modal");
   const area = document.querySelector<HTMLTextAreaElement>("#save-json-area");
   if (!modal || !area) return;
-  area.value = exportSaveJson(save);
+  area.value = exportSaveCode(save);
+  modal.classList.add("is-open");
+}
+
+function openStatsModal(): void {
+  const modal = document.querySelector<HTMLDivElement>("#stats-modal");
+  const body = document.querySelector<HTMLDivElement>("#stats-body");
+  if (!modal || !body) return;
+  renderStatsModal(body, {
+    save,
+    globalStats,
+    onOpenChar: (ch) => {
+      if (save.discovered.includes(ch)) {
+        modal.classList.remove("is-open");
+        openCharDetail(ch);
+      }
+    },
+  });
   modal.classList.add("is-open");
 }
 
@@ -1376,6 +1421,7 @@ function mountApp(): void {
               <div class="filter-tabs">
                 <button id="filter-all" class="filter-btn is-active" type="button">全部</button>
                 <button id="filter-first" class="filter-btn" type="button">始制</button>
+                <button id="filter-bookmark" class="filter-btn" type="button">书签</button>
               </div>
               <select id="sort-select" class="sort-select" aria-label="排序方式">
                 ${CHAR_SORT_OPTIONS.map(
@@ -1388,6 +1434,7 @@ function mountApp(): void {
           <div id="char-grid" class="char-grid"></div>
           <div class="sidebar-foot">
             <span id="sidebar-count"></span>
+            <button id="stats-panel-btn" class="sidebar-foot-btn" type="button" title="查看个人造字统计">统计</button>
           </div>
         </aside>
       </main>
@@ -1423,13 +1470,24 @@ function mountApp(): void {
       </div>
     </div>
 
+    <div id="stats-modal" class="modal-backdrop" role="dialog" aria-modal="true">
+      <div class="modal-card modal-card-stats">
+        <div class="modal-header">
+          <span class="modal-title">字海统计</span>
+          <button class="modal-close" data-close-modal="stats-modal" type="button">×</button>
+        </div>
+        <div id="stats-body"></div>
+      </div>
+    </div>
+
     <div id="save-modal" class="modal-backdrop" role="dialog" aria-modal="true">
       <div class="modal-card">
         <div class="modal-header">
-          <span class="modal-title">本地存档（JSON）</span>
+          <span class="modal-title">本地存档码</span>
           <button class="modal-close" data-close-modal="save-modal" type="button">×</button>
         </div>
         <div class="save-actions">
+          <div class="save-hint">已启用防篡改存档码，同时兼容导入旧版 JSON 存档。</div>
           <textarea id="save-json-area" class="save-textarea" spellcheck="false"></textarea>
           <div class="btn-row">
             <button id="copy-save-btn" class="action-btn is-primary" type="button">复制存档</button>
@@ -1538,6 +1596,7 @@ function mountApp(): void {
     }
     if (e.key === "Escape") {
       document.querySelector("#chronicle-modal")?.classList.remove("is-open");
+      document.querySelector("#stats-modal")?.classList.remove("is-open");
       document.querySelector("#save-modal")?.classList.remove("is-open");
     }
   });
@@ -1547,18 +1606,28 @@ function mountApp(): void {
     renderSidebar();
   });
 
-  document.querySelector<HTMLButtonElement>("#filter-all")?.addEventListener("click", () => {
-    filterMode = "all";
-    document.querySelector("#filter-all")?.classList.add("is-active");
-    document.querySelector("#filter-first")?.classList.remove("is-active");
+  const applyFilterTab = (mode: "all" | "first" | "bookmark") => {
+    filterMode = mode;
+    document.querySelector("#filter-all")?.classList.toggle("is-active", mode === "all");
+    document.querySelector("#filter-first")?.classList.toggle("is-active", mode === "first");
+    document.querySelector("#filter-bookmark")?.classList.toggle("is-active", mode === "bookmark");
     renderSidebar();
+  };
+
+  document.querySelector<HTMLButtonElement>("#filter-all")?.addEventListener("click", () => {
+    applyFilterTab("all");
   });
 
   document.querySelector<HTMLButtonElement>("#filter-first")?.addEventListener("click", () => {
-    filterMode = "first";
-    document.querySelector("#filter-first")?.classList.add("is-active");
-    document.querySelector("#filter-all")?.classList.remove("is-active");
-    renderSidebar();
+    applyFilterTab("first");
+  });
+
+  document.querySelector<HTMLButtonElement>("#filter-bookmark")?.addEventListener("click", () => {
+    applyFilterTab("bookmark");
+  });
+
+  document.querySelector<HTMLButtonElement>("#stats-panel-btn")?.addEventListener("click", () => {
+    openStatsModal();
   });
 
   const workspaceEl = document.querySelector<HTMLElement>("#workspace");
@@ -1719,9 +1788,9 @@ function mountApp(): void {
   document.querySelector<HTMLButtonElement>("#import-save-btn")?.addEventListener("click", () => {
     const area = document.querySelector<HTMLTextAreaElement>("#save-json-area");
     if (!area) return;
-    const parsed = parseSaveJson(area.value);
+    const parsed = parseSaveInput(area.value);
     if (!parsed) {
-      showToast("导入失败", "存档 JSON 格式无效");
+      showToast("导入失败", "存档码校验未通过或格式无效");
       return;
     }
     save = parsed;

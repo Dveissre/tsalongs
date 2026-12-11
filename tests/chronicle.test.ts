@@ -7,6 +7,7 @@ import {
   evaluateChronicle,
   syncMilestones,
 } from "../src/state/chronicle";
+import { computePlayerStats } from "../src/ui/stats-modal";
 import {
   createInitialSaveState,
   markAllMilestonesRead,
@@ -118,5 +119,15 @@ describe("chronicle (纪略) milestones", () => {
     ]) {
       expect(statuses.find((s) => s.def.id === id)?.unlocked).toBe(true);
     }
+
+    // Every 逸闻 entry carries an unlockHint shown after unlock
+    const yiwen = CHRONICLE_MILESTONES.filter((m) => m.volume === "yiwen");
+    expect(yiwen.every((m) => Boolean(m.unlockHint && m.unlockHint.length > 0))).toBe(true);
+
+    // Stats engine computes L1/L2/L3, depth, hubs & 81-bin heatmap cleanly
+    const stats = computePlayerStats(state);
+    expect(stats.levelCounts.l3).toBeGreaterThanOrEqual(400);
+    expect(stats.heatmapBins).toHaveLength(81);
+    expect(stats.topHubs.length).toBeGreaterThan(0);
   });
 });
