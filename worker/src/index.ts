@@ -13,6 +13,10 @@ import type {
   AdminOverrideRequest,
   AdminOverrideResponse,
   AdminRankedCandidate,
+  AdminReportCharTuple,
+  AdminReportHubItem,
+  AdminReportLayerItem,
+  AdminReportResponse,
   AdminRerollResponse,
   AdminReverseCandidate,
   AdminReverseRerollResponse,
@@ -33,6 +37,9 @@ import type {
 } from "../../shared/protocol.ts";
 import {
   STARTER_CHARS,
+  TONGYONG_LEVEL_1,
+  TONGYONG_LEVEL_2,
+  TONGYONG_LEVEL_3,
   TONGYONG_TOTAL_COUNT,
   getCharLevel,
   getTongyongIndex,
@@ -2149,6 +2156,335 @@ async function handleAdminConfig(
   return jsonResponse(fresh, 200, allowOrigin);
 }
 
+let cachedAllTongyongChars: string[] | null = null;
+function getAllTongyongChars(): string[] {
+  if (!cachedAllTongyongChars) {
+    cachedAllTongyongChars = [
+      ...Array.from(TONGYONG_LEVEL_1),
+      ...Array.from(TONGYONG_LEVEL_2),
+      ...Array.from(TONGYONG_LEVEL_3),
+    ];
+  }
+  return cachedAllTongyongChars;
+}
+
+async function handleAdminReport(
+  request: Request,
+  env: Env,
+  allowOrigin: string | null,
+  deps: Required<WorkerDeps>
+): Promise<Response> {
+  const authErr = await requireAdminAuth(request, env, allowOrigin);
+  if (authErr) return authErr;
+
+  const now = deps.now();
+
+  const [discRes, liveRes, presetRes] = await Promise.all([
+    env.DB.prepare("SELECT char FROM discovered_chars").all<{ char: string }>(),
+    env.DB.prepare(
+      "SELECT pair_key, char_a, char_b, result_char, model FROM recipes"
+    ).all<{
+      pair_key: string;
+      char_a: string;
+      char_b: string;
+      result_char: string | null;
+      model: string;
+    }>(),
+    env.DB.prepare(
+      "SELECT pair_key, char_a, char_b, result_char, source FROM preset_recipes"
+    )
+      .all<{
+        pair_key: string;
+        char_a: string;
+        char_b: string;
+        result_char: string;
+        source: string;
+      }>()
+      .catch(() => ({ results: [] as Array<{
+        pair_key: string;
+        char_a: string;
+        char_b: string;
+        result_char: string;
+        source: string;
+      }> })),
+  ]);
+
+  const discoveredSet = new Set<string>();
+  for (const row of discRes.results ?? []) {
+    if (row.char) discoveredSet.add(row.char);
+  }
+
+  const merged = new Map<string, GraphEdgeLite>();
+  const presetEdges: GraphEdgeLite[] = [];
+  const hiddenPresetKeys = new Set<string>();
+  const presetRows = presetRes.results ?? [];
+  for (const p of presetRows) {
+    if (!p.result_char) continue;
+    hiddenPresetKeys.add(p.pair_key);
+    const edge: GraphEdgeLite = {
+      pairKey: p.pair_key,
+      a: p.char_a,
+      b: p.char_b,
+      result: p.result_char,
+      reason: "",
+      source: p.source ? `preset:${p.source}` : "preset",
+      fromLive: false,
+    };
+    presetEdges.push(edge);
+    merged.set(p.pair_key, edge);
+  }
+
+  let liveValidRecipes = 0;
+  let liveNullRecipes = 0;
+  let liveAiRecipes = 0;
+  let livePresetPromoted = 0;
+  let liveSeedRecipes = 0;
+  let liveAdminRecipes = 0;
+  const liveOutDeg = new Map<string, number>();
+  const liveInDeg = new Map<string, number>();
+
+  const liveRows = liveRes.results ?? [];
+  for (const r of liveRows) {
+    const m = String(r.model ?? "");
+    if (m.startsWith("preset:") || m === "preset") livePresetPromoted += 1;
+    else if (m === "seed") liveSeedRecipes += 1;
+    else if (m === "admin") liveAdminRecipes += 1;
+    else liveAiRecipes += 1;
+
+    if (!r.result_char) {
+      liveNullRecipes += 1;
+      continue;
+    }
+    liveValidRecipes += 1;
+    hiddenPresetKeys.delete(r.pair_key);
+    liveOutDeg.set(r.char_a, (liveOutDeg.get(r.char_a) ?? 0) + 1);
+    if (r.char_b !== r.char_a) {
+      liveOutDeg.set(r.char_b, (liveOutDeg.get(r.char_b) ?? 0) + 1);
+    }
+    liveInDeg.set(r.result_char, (liveInDeg.get(r.result_char) ?? 0) + 1);
+    merged.set(r.pair_key, {
+      pairKey: r.pair_key,
+      a: r.char_a,
+      b: r.char_b,
+      result: r.result_char,
+      reason: "",
+      source: m || "live",
+      fromLive: true,
+    });
+  }
+
+  const mergedEdges = Array.from(merged.values());
+  const { depth, parentEdge } = computeHypergraphBfs(mergedEdges);
+  const { depth: presetOnlyDepth } = computeHypergraphBfs(presetEdges);
+
+  const totalOutDeg = new Map<string, number>();
+  const totalInDeg = new Map<string, number>();
+  for (const e of mergedEdges) {
+    totalOutDeg.set(e.a, (totalOutDeg.get(e.a) ?? 0) + 1);
+    if (e.b !== e.a) {
+      totalOutDeg.set(e.b, (totalOutDeg.get(e.b) ?? 0) + 1);
+    }
+    totalInDeg.set(e.result, (totalInDeg.get(e.result) ?? 0) + 1);
+  }
+
+  const allChars = getAllTongyongChars();
+  const layerMap = new Map<number, AdminReportLayerItem>();
+  const lvAcc = {
+    1: { total: 0, disc: 0, dSum: 0, dReach: 0, discDSum: 0, discDReach: 0 },
+    2: { total: 0, disc: 0, dSum: 0, dReach: 0, discDSum: 0, discDReach: 0 },
+    3: { total: 0, disc: 0, dSum: 0, dReach: 0, discDSum: 0, discDReach: 0 },
+  };
+
+  let maxDepth = 0;
+  let sumDepthAll = 0;
+  let reachableCount = 0;
+  let sumDepthDisc = 0;
+  let discReachableCount = 0;
+  let shortcutCharsCount = 0;
+  const unreachableChars: string[] = [];
+  const charTuples: AdminReportCharTuple[] = [];
+
+  for (let i = 0; i < allChars.length; i += 1) {
+    const ch = allChars[i];
+    const tyIdx = i + 1;
+    const rawLv = getCharLevel(ch);
+    const lv: 1 | 2 | 3 = rawLv === 2 ? 2 : rawLv === 3 ? 3 : 1;
+    const isDisc = discoveredSet.has(ch);
+    const d = depth.get(ch);
+    const pe = parentEdge.get(ch);
+    const pairStr = pe ? `${pe.a}+${pe.b}` : "";
+    const fromLive: 0 | 1 = pe?.fromLive ? 1 : 0;
+    const od = totalOutDeg.get(ch) ?? 0;
+    const id = totalInDeg.get(ch) ?? 0;
+
+    lvAcc[lv].total += 1;
+    if (isDisc) lvAcc[lv].disc += 1;
+
+    if (d === undefined) {
+      unreachableChars.push(ch);
+      charTuples.push([ch, tyIdx, lv, -1, isDisc ? 1 : 0, od, id, "", 0]);
+      continue;
+    }
+
+    reachableCount += 1;
+    sumDepthAll += d;
+    if (d > maxDepth) maxDepth = d;
+    lvAcc[lv].dSum += d;
+    lvAcc[lv].dReach += 1;
+
+    if (isDisc) {
+      discReachableCount += 1;
+      sumDepthDisc += d;
+      lvAcc[lv].discDSum += d;
+      lvAcc[lv].discDReach += 1;
+    }
+
+    const pd = presetOnlyDepth.get(ch);
+    if (pd !== undefined && d < pd) {
+      shortcutCharsCount += 1;
+    }
+
+    let st = layerMap.get(d);
+    if (!st) {
+      st = {
+        depth: d,
+        total: 0,
+        discovered: 0,
+        undiscovered: 0,
+        l1: 0,
+        l2: 0,
+        l3: 0,
+        l1Discovered: 0,
+        l2Discovered: 0,
+        l3Discovered: 0,
+        liveShortestCount: 0,
+      };
+      layerMap.set(d, st);
+    }
+    st.total += 1;
+    if (isDisc) st.discovered += 1;
+    else st.undiscovered += 1;
+    if (lv === 1) {
+      st.l1 += 1;
+      if (isDisc) st.l1Discovered += 1;
+    } else if (lv === 2) {
+      st.l2 += 1;
+      if (isDisc) st.l2Discovered += 1;
+    } else {
+      st.l3 += 1;
+      if (isDisc) st.l3Discovered += 1;
+    }
+    if (fromLive === 1) st.liveShortestCount += 1;
+
+    charTuples.push([ch, tyIdx, lv, d, isDisc ? 1 : 0, od, id, pairStr, fromLive]);
+  }
+
+  const toHubItem = (t: AdminReportCharTuple): AdminReportHubItem => ({
+    char: t[0],
+    tongyongIndex: t[1],
+    level: t[2],
+    depth: t[3] >= 0 ? t[3] : null,
+    discovered: t[4] === 1,
+    outDegree: t[5],
+    liveOutDegree: liveOutDeg.get(t[0]) ?? 0,
+    inDegree: t[6],
+    liveInDegree: liveInDeg.get(t[0]) ?? 0,
+    shortestPair: t[7],
+    fromLive: t[8] === 1,
+  });
+
+  const undiscoveredHubs = charTuples
+    .filter((t) => t[4] === 0 && t[5] > 0)
+    .sort((a, b) => b[5] - a[5] || (a[3] < 0 ? 999 : a[3]) - (b[3] < 0 ? 999 : b[3]) || a[1] - b[1])
+    .slice(0, 30)
+    .map(toHubItem);
+
+  const globalHubs = charTuples
+    .filter((t) => t[5] > 0)
+    .sort((a, b) => b[5] - a[5] || a[1] - b[1])
+    .slice(0, 30)
+    .map(toHubItem);
+
+  const liveHubs = charTuples
+    .filter((t) => (liveOutDeg.get(t[0]) ?? 0) > 0)
+    .sort((a, b) => (liveOutDeg.get(b[0]) ?? 0) - (liveOutDeg.get(a[0]) ?? 0) || b[5] - a[5])
+    .slice(0, 25)
+    .map(toHubItem);
+
+  const topConvergent = charTuples
+    .filter((t) => t[6] > 0)
+    .sort((a, b) => b[6] - a[6] || a[1] - b[1])
+    .slice(0, 25)
+    .map(toHubItem);
+
+  const deepUndiscoveredL1 = charTuples
+    .filter((t) => t[2] === 1 && t[4] === 0 && t[3] >= 8)
+    .sort((a, b) => b[3] - a[3] || b[5] - a[5] || a[1] - b[1])
+    .slice(0, 60)
+    .map(toHubItem);
+
+  const shallowL3 = charTuples
+    .filter((t) => t[2] === 3 && t[3] >= 0 && t[3] <= 4)
+    .sort((a, b) => a[3] - b[3] || a[1] - b[1])
+    .slice(0, 80)
+    .map(toHubItem);
+
+  const round2 = (v: number) => Math.round(v * 100) / 100;
+  const layers = Array.from(layerMap.values()).sort((a, b) => a.depth - b.depth);
+
+  const payload: AdminReportResponse = {
+    generatedAt: now,
+    totalPool: TONGYONG_TOTAL_COUNT,
+    discoveredCount: discoveredSet.size,
+    undiscoveredCount: Math.max(0, TONGYONG_TOTAL_COUNT - discoveredSet.size),
+    reachableCount,
+    unreachableChars,
+    mergedActiveEdges: mergedEdges.length,
+    liveRecipesTotal: liveRows.length,
+    liveValidRecipes,
+    liveNullRecipes,
+    liveAiRecipes,
+    livePresetPromoted,
+    liveSeedRecipes,
+    liveAdminRecipes,
+    presetsTotal: presetRows.length,
+    presetsRemainingHidden: hiddenPresetKeys.size,
+    maxDepth,
+    meanDepthAll: reachableCount > 0 ? round2(sumDepthAll / reachableCount) : 0,
+    meanDepthDiscovered: discReachableCount > 0 ? round2(sumDepthDisc / discReachableCount) : 0,
+    shortcutCharsCount,
+    layers,
+    levelSummary: {
+      l1: {
+        total: lvAcc[1].total,
+        discovered: lvAcc[1].disc,
+        meanDepthAll: lvAcc[1].dReach > 0 ? round2(lvAcc[1].dSum / lvAcc[1].dReach) : 0,
+        meanDepthDiscovered: lvAcc[1].discDReach > 0 ? round2(lvAcc[1].discDSum / lvAcc[1].discDReach) : 0,
+      },
+      l2: {
+        total: lvAcc[2].total,
+        discovered: lvAcc[2].disc,
+        meanDepthAll: lvAcc[2].dReach > 0 ? round2(lvAcc[2].dSum / lvAcc[2].dReach) : 0,
+        meanDepthDiscovered: lvAcc[2].discDReach > 0 ? round2(lvAcc[2].discDSum / lvAcc[2].discDReach) : 0,
+      },
+      l3: {
+        total: lvAcc[3].total,
+        discovered: lvAcc[3].disc,
+        meanDepthAll: lvAcc[3].dReach > 0 ? round2(lvAcc[3].dSum / lvAcc[3].dReach) : 0,
+        meanDepthDiscovered: lvAcc[3].discDReach > 0 ? round2(lvAcc[3].discDSum / lvAcc[3].discDReach) : 0,
+      },
+    },
+    charTuples,
+    undiscoveredHubs,
+    globalHubs,
+    liveHubs,
+    topConvergent,
+    deepUndiscoveredL1,
+    shallowL3,
+  };
+  return jsonResponse(payload, 200, allowOrigin);
+}
+
 export async function handleWorkerRequest(
   request: Request,
   env: Env,
@@ -2199,6 +2535,9 @@ export async function handleWorkerRequest(
     }
     if (request.method === "POST" && url.pathname === "/api/admin/monitor") {
       return await handleAdminMonitor(request, env, allowOrigin, deps);
+    }
+    if (request.method === "POST" && url.pathname === "/api/admin/report") {
+      return await handleAdminReport(request, env, allowOrigin, deps);
     }
     if (request.method === "POST" && url.pathname === "/api/admin/config") {
       return await handleAdminConfig(request, env, allowOrigin, deps);

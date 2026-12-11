@@ -282,3 +282,90 @@ export interface AdminMonitorResponse {
   recentRecipes: AdminMonitorRecipeItem[];
   dailyUsageHistory: AdminMonitorDailyUsageItem[];
 }
+
+export interface AdminReportLayerItem {
+  depth: number;
+  total: number;
+  discovered: number;
+  undiscovered: number;
+  l1: number;
+  l2: number;
+  l3: number;
+  l1Discovered: number;
+  l2Discovered: number;
+  l3Discovered: number;
+  liveShortestCount: number;
+}
+
+export interface AdminReportLevelStat {
+  total: number;
+  discovered: number;
+  meanDepthAll: number;
+  meanDepthDiscovered: number;
+}
+
+export interface AdminReportHubItem {
+  char: string;
+  level: 1 | 2 | 3 | null;
+  tongyongIndex: number | null;
+  depth: number | null;
+  discovered: boolean;
+  outDegree: number;
+  liveOutDegree: number;
+  inDegree: number;
+  liveInDegree: number;
+  shortestPair: string;
+  fromLive: boolean;
+}
+
+/**
+ * Compact per-character tuple for instant client-side drill-down without extra D1 queries:
+ * [char, tongyongIndex, level(1|2|3), depth(-1 if unreachable), discovered(0|1), outDegree, inDegree, shortestPair, fromLive(0|1)]
+ */
+export type AdminReportCharTuple = [
+  string,
+  number,
+  1 | 2 | 3,
+  number,
+  0 | 1,
+  number,
+  number,
+  string,
+  0 | 1,
+];
+
+export interface AdminReportResponse {
+  generatedAt: number;
+  totalPool: number;
+  discoveredCount: number;
+  undiscoveredCount: number;
+  reachableCount: number;
+  unreachableChars: string[];
+  mergedActiveEdges: number;
+  liveRecipesTotal: number;
+  liveValidRecipes: number;
+  liveNullRecipes: number;
+  liveAiRecipes: number;
+  livePresetPromoted: number;
+  liveSeedRecipes: number;
+  liveAdminRecipes: number;
+  presetsTotal: number;
+  presetsRemainingHidden: number;
+  maxDepth: number;
+  meanDepthAll: number;
+  meanDepthDiscovered: number;
+  shortcutCharsCount: number;
+  layers: AdminReportLayerItem[];
+  levelSummary: {
+    l1: AdminReportLevelStat;
+    l2: AdminReportLevelStat;
+    l3: AdminReportLevelStat;
+  };
+  charTuples: AdminReportCharTuple[];
+  undiscoveredHubs: AdminReportHubItem[];
+  globalHubs: AdminReportHubItem[];
+  liveHubs: AdminReportHubItem[];
+  topConvergent: AdminReportHubItem[];
+  deepUndiscoveredL1: AdminReportHubItem[];
+  shallowL3: AdminReportHubItem[];
+}

@@ -8,6 +8,7 @@ import type {
   AdminOverrideRequest,
   AdminOverrideResponse,
   AdminRankedCandidate,
+  AdminReportResponse,
   AdminRerollResponse,
   AdminReverseCandidate,
   AdminReverseRerollResponse,
@@ -26,6 +27,7 @@ import {
   type TreeOrientation,
 } from "../ui/synthesis-tree.ts";
 import { applyTheme, cycleTheme, loadSavedTheme } from "../ui/theme.ts";
+import { renderAdminReportPane } from "./report-pane.ts";
 
 applyTheme(loadSavedTheme(), false);
 
@@ -112,8 +114,11 @@ class AdminStandaloneApp {
   private adminKey = sessionStorage.getItem(ADMIN_KEY_STORAGE) ?? "";
   private primaryBaseUrl = localStorage.getItem(ADMIN_PRIMARY_URL_STORAGE) ?? API_BASE_URL;
   private verifyInfo: AdminVerifyResponse | null = null;
-  private activeTab: "monitor" | "char" | "recipe" = "monitor";
+  private activeTab: "monitor" | "report" | "char" | "recipe" = "monitor";
   private monitorData: AdminMonitorResponse | null = null;
+  private reportData: AdminReportResponse | null = null;
+  private reportLoading = false;
+  private reportLastElapsedMs = 0;
   private monitorIntervalSec = 0;
   private monitorLimit = 50;
   private monitorTimer: number | null = null;
@@ -330,6 +335,7 @@ class AdminStandaloneApp {
         <div class="tab-bar">
           <div class="tab-group" role="tablist">
             <button id="tab-monitor-btn" class="tab-btn${this.activeTab === "monitor" ? " is-active" : ""}" type="button" role="tab">全服监控</button>
+            <button id="tab-report-btn" class="tab-btn${this.activeTab === "report" ? " is-active" : ""}" type="button" role="tab">图谱报告</button>
             <button id="tab-char-btn" class="tab-btn${this.activeTab === "char" ? " is-active" : ""}" type="button" role="tab">单字档案与合成树</button>
             <button id="tab-recipe-btn" class="tab-btn${this.activeTab === "recipe" ? " is-active" : ""}" type="button" role="tab">配方管理与覆写</button>
           </div>
@@ -364,6 +370,24 @@ class AdminStandaloneApp {
           </div>
 
           <div id="monitor-body" style="margin-top:16px;display:flex;flex-direction:column;gap:16px;"></div>
+        </section>
+
+        <!-- ==================== TAB 0.5: FULL GRAPH REPORT ==================== -->
+        <section id="pane-report" style="${this.activeTab === "report" ? "" : "display:none"}" class="pane-wrap">
+          <div class="panel-card">
+            <div class="monitor-bar">
+              <div class="monitor-live-indicator">
+                <strong>全图谱实时分析报告</strong>
+                <span id="report-meta-text" style="color:var(--ink-muted);font-size:12px;">按需手动拉取实盘 + 预设全量图谱（不自动轮询）</span>
+              </div>
+              <div class="row">
+                <button id="report-refresh-btn" class="btn btn-sm btn-primary" type="button">生成 / 刷新报告</button>
+              </div>
+            </div>
+            <div id="report-feedback" class="feedback"></div>
+          </div>
+
+          <div id="report-body" style="margin-top:16px;display:flex;flex-direction:column;gap:16px;"></div>
         </section>
 
         <!-- ==================== TAB 1: CHAR INSPECTOR ==================== -->
@@ -458,9 +482,14 @@ class AdminStandaloneApp {
     if (this.currentCharInfo) {
       this.renderCharInfo(this.currentCharInfo);
     }
+    if (this.reportData) {
+      this.renderReportBody();
+    }
     if (this.activeTab === "monitor") {
       void this.refreshMonitor(true);
       this.startMonitorPolling();
+    } else if (this.activeTab === "report" && !this.reportData) {
+      void this.refreshReport();
     }
   }
 
@@ -478,6 +507,7 @@ class AdminStandaloneApp {
       this.verifyInfo = null;
       this.currentCharInfo = null;
       this.monitorData = null;
+      this.reportData = null;
       this.monitorSeenChars.clear();
       this.monitorNewChars.clear();
       sessionStorage.removeItem(ADMIN_KEY_STORAGE);
@@ -492,8 +522,14 @@ class AdminStandaloneApp {
     });
 
     this.el<HTMLButtonElement>("#tab-monitor-btn")?.addEventListener("click", () => this.switchTab("monitor"));
+    this.el<HTMLButtonElement>("#tab-report-btn")?.addEventListener("click", () => this.switchTab("report"));
     this.el<HTMLButtonElement>("#tab-char-btn")?.addEventListener("click", () => this.switchTab("char"));
     this.el<HTMLButtonElement>("#tab-recipe-btn")?.addEventListener("click", () => this.switchTab("recipe"));
+
+    // Report tab events
+    this.el<HTMLButtonElement>("#report-refresh-btn")?.addEventListener("click", () => {
+      void this.refreshReport();
+    });
 
     // Tab 0 (Monitor) events
     this.el<HTMLSelectElement>("#monitor-interval-select")?.addEventListener("change", (ev) => {
@@ -602,15 +638,18 @@ class AdminStandaloneApp {
     }
   }
 
-  private switchTab(tab: "monitor" | "char" | "recipe"): void {
+  private switchTab(tab: "monitor" | "report" | "char" | "recipe"): void {
     this.activeTab = tab;
     this.el("#tab-monitor-btn")?.classList.toggle("is-active", tab === "monitor");
+    this.el("#tab-report-btn")?.classList.toggle("is-active", tab === "report");
     this.el("#tab-char-btn")?.classList.toggle("is-active", tab === "char");
     this.el("#tab-recipe-btn")?.classList.toggle("is-active", tab === "recipe");
     const paneMonitor = this.el<HTMLElement>("#pane-monitor");
+    const paneReport = this.el<HTMLElement>("#pane-report");
     const paneChar = this.el<HTMLElement>("#pane-char");
     const paneRecipe = this.el<HTMLElement>("#pane-recipe");
     if (paneMonitor) paneMonitor.style.display = tab === "monitor" ? "" : "none";
+    if (paneReport) paneReport.style.display = tab === "report" ? "" : "none";
     if (paneChar) paneChar.style.display = tab === "char" ? "" : "none";
     if (paneRecipe) paneRecipe.style.display = tab === "recipe" ? "" : "none";
 
@@ -620,6 +659,72 @@ class AdminStandaloneApp {
     } else {
       this.stopMonitorPolling();
     }
+    if (tab === "report" && !this.reportData && !this.reportLoading) {
+      void this.refreshReport();
+    }
+  }
+
+  // ==================== TAB 0.5: FULL GRAPH REPORT ====================
+  private async refreshReport(): Promise<void> {
+    if (this.reportLoading) return;
+    this.reportLoading = true;
+    const btn = this.el<HTMLButtonElement>("#report-refresh-btn");
+    const fb = this.el<HTMLDivElement>("#report-feedback");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "计算图谱中…";
+    }
+    if (fb) {
+      fb.className = "feedback";
+      fb.textContent = "正在拉取实盘与预设配方并运行全图 BFS…";
+    }
+    const t0 = performance.now();
+    try {
+      const data = await adminPost<AdminReportResponse>(
+        this.primaryBaseUrl,
+        "/api/admin/report",
+        this.adminKey,
+        {}
+      );
+      this.reportData = data;
+      this.reportLastElapsedMs = Math.round(performance.now() - t0);
+      if (fb) {
+        fb.className = "feedback is-ok";
+        fb.textContent = `报告已生成（耗时 ${this.reportLastElapsedMs} ms，合并 ${data.mergedActiveEdges.toLocaleString()} 条活跃边）。`;
+      }
+      this.renderReportBody();
+    } catch (err) {
+      if (fb) {
+        fb.className = "feedback is-error";
+        fb.textContent = err instanceof Error ? err.message : "拉取图谱报告失败。";
+      }
+    } finally {
+      this.reportLoading = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "生成 / 刷新报告";
+      }
+    }
+  }
+
+  private renderReportBody(): void {
+    const body = this.el<HTMLDivElement>("#report-body");
+    const meta = this.el<HTMLSpanElement>("#report-meta-text");
+    if (!body || !this.reportData) return;
+    if (meta) {
+      meta.textContent = `生成于 ${formatTime(this.reportData.generatedAt)}${this.reportLastElapsedMs ? `（${this.reportLastElapsedMs} ms）` : ""} · 已解锁 ${this.reportData.discoveredCount} / ${this.reportData.totalPool}`;
+    }
+    renderAdminReportPane(body, this.reportData, {
+      onInspectChar: (ch) => {
+        const input = this.el<HTMLInputElement>("#char-query-input");
+        if (input) input.value = ch;
+        this.switchTab("char");
+        void this.lookupChar(ch);
+      },
+      onEditRecipe: (a, b) => {
+        this.jumpToRecipeEditor(a, b);
+      },
+    });
   }
 
   // ==================== TAB 0: GLOBAL MONITOR ====================

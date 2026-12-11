@@ -7,6 +7,7 @@ import type {
   AdminLookupResponse,
   AdminMonitorResponse,
   AdminOverrideResponse,
+  AdminReportResponse,
   AdminRerollResponse,
   AdminReverseRerollResponse,
   AdminRuntimeConfigResponse,
@@ -244,6 +245,10 @@ function createMockD1() {
           }
           if (sql.includes("FROM recipes WHERE result_char IS NOT NULL")) {
             const rows = Array.from(recipes.values()).filter((r) => r.result_char !== null);
+            return { results: rows as unknown as T[] };
+          }
+          if (sql.trim() === "SELECT pair_key, char_a, char_b, result_char, model FROM recipes") {
+            const rows = Array.from(recipes.values());
             return { results: rows as unknown as T[] };
           }
           if (sql.trim() === "SELECT pair_key FROM recipes") {
@@ -1789,5 +1794,82 @@ describe("Worker API integration", () => {
     expect(resetCfg.dailyLlmCap).toBe(10000);
     expect(resetCfg.dailyLlmCapOverride).toBeNull();
     resetWorkerRuntimeCache();
+  });
+
+  it("computes full-graph layer distribution, unlocked ratios, and hubs via /api/admin/report", async () => {
+    const db = createMockD1();
+    const now = Date.UTC(2026, 11, 12, 1, 0, 0);
+    // Live discovered: 五行(D0) + 汽(D1)
+    db.discovered.set("汽", { char: "汽", first_pair_key: "水|火", flavor: "蒸云化雨", discovered_at: now - 2000 });
+    db.recipes.set("水|火", {
+      pair_key: "水|火",
+      char_a: "水",
+      char_b: "火",
+      result_char: "汽",
+      reason: "水遇烈火化汽",
+      model: "deepseek-flash",
+      created_at: now - 2000,
+    });
+    // Undiscovered presets: 斧(D1), 云(D2 via 汽+水), 雨(D3 via 云+水)
+    db.presetRecipes.set("木|金", {
+      pair_key: "木|金",
+      char_a: "木",
+      char_b: "金",
+      result_char: "斧",
+      reason: "金木成斧",
+      source: "seed",
+    });
+    db.presetRecipes.set("水|汽", {
+      pair_key: "水|汽",
+      char_a: "水",
+      char_b: "汽",
+      result_char: "云",
+      reason: "水汽升腾为云",
+      source: "seed",
+    });
+    db.presetRecipes.set("云|水", {
+      pair_key: "云|水",
+      char_a: "云",
+      char_b: "水",
+      result_char: "雨",
+      reason: "云水降落为雨",
+      source: "seed",
+    });
+
+    const env = makeEnv(db, { ADMIN_SECRET: "adm-rep" });
+    const res = await handleWorkerRequest(
+      new Request("https://api.example.com/api/admin/report", {
+        method: "POST",
+        headers: {
+          Origin: "https://dveissre.github.io",
+          "Content-Type": "application/json",
+          "X-Admin-Key": "adm-rep",
+        },
+        body: JSON.stringify({}),
+      }),
+      env,
+      { now: () => now }
+    );
+    expect(res.status).toBe(200);
+    const rep = (await res.json()) as AdminReportResponse;
+    expect(rep.discoveredCount).toBe(6);
+    expect(rep.reachableCount).toBe(9);
+    expect(rep.maxDepth).toBe(3);
+    expect(rep.liveValidRecipes).toBe(1);
+    expect(rep.presetsTotal).toBe(3);
+
+    const d1 = rep.layers.find((l) => l.depth === 1);
+    expect(d1).toMatchObject({ depth: 1, total: 2, discovered: 1, undiscovered: 1 });
+    const d2 = rep.layers.find((l) => l.depth === 2);
+    expect(d2).toMatchObject({ depth: 2, total: 1, discovered: 0, undiscovered: 1 });
+
+    // 云 is undiscovered and supports 雨 (outDegree = 1) -> appears in undiscoveredHubs
+    expect(rep.undiscoveredHubs.some((h) => h.char === "云" && h.outDegree === 1)).toBe(true);
+    // charTuples contains all 8,105 chars, including 斧 at depth 1 undiscovered
+    const axeTuple = rep.charTuples.find((t) => t[0] === "斧");
+    expect(axeTuple).toBeDefined();
+    expect(axeTuple?.[3]).toBe(1);
+    expect(axeTuple?.[4]).toBe(0);
+    expect(axeTuple?.[7]).toBe("木+金");
   });
 });
