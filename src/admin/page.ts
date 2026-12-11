@@ -264,6 +264,33 @@ class AdminStandaloneApp {
       </header>
 
       <main class="admin-main">
+        <div class="panel-card">
+          <h2 class="panel-card-title">
+            <span>目标后端配置</span>
+            <span style="font-size:12px;font-weight:400;color:var(--ink-muted);">单字风味、反向写入、配方覆写均按此处勾选同步写入</span>
+          </h2>
+          <div class="row">
+            <label class="check-label">
+              <input id="admin-target-local" type="checkbox" checked />
+              <span>覆写主后端（${escapeHtml(primaryLabel)}）</span>
+            </label>
+            <label class="check-label">
+              <input id="admin-target-remote" type="checkbox" ${savedSyncRemote ? "checked" : ""} />
+              <span>同时覆写第二后端（如线上 Worker）</span>
+            </label>
+          </div>
+          <div id="admin-remote-box" class="remote-box" style="${savedSyncRemote ? "" : "display:none"}">
+            <label class="field grow">
+              <span>第二后端 Worker 地址</span>
+              <input id="admin-remote-url" class="input" type="url" value="${escapeHtml(savedRemoteUrl)}" placeholder="${escapeHtml(DEFAULT_REMOTE_URL)}" />
+            </label>
+            <label class="field grow">
+              <span>第二后端口令（留空复用当前口令）</span>
+              <input id="admin-remote-key" class="input" type="password" value="${escapeHtml(savedRemoteKey)}" placeholder="可留空" autocomplete="off" />
+            </label>
+          </div>
+        </div>
+
         <div class="tab-bar">
           <div class="tab-group" role="tablist">
             <button id="tab-char-btn" class="tab-btn${this.activeTab === "char" ? " is-active" : ""}" type="button" role="tab">单字档案与合成树</button>
@@ -294,30 +321,6 @@ class AdminStandaloneApp {
         <!-- ==================== TAB 2: RECIPE MANAGER ==================== -->
         <section id="pane-recipe" style="${this.activeTab === "recipe" ? "" : "display:none"}" class="pane-wrap">
           <div class="panel-card">
-            <h2 class="panel-card-title">目标后端配置</h2>
-            <div class="row">
-              <label class="check-label">
-                <input id="admin-target-local" type="checkbox" checked />
-                <span>覆写主后端（${escapeHtml(primaryLabel)}）</span>
-              </label>
-              <label class="check-label">
-                <input id="admin-target-remote" type="checkbox" ${savedSyncRemote ? "checked" : ""} />
-                <span>同时覆写第二后端（如线上 Worker）</span>
-              </label>
-            </div>
-            <div id="admin-remote-box" class="remote-box" style="${savedSyncRemote ? "" : "display:none"}">
-              <label class="field grow">
-                <span>第二后端 Worker 地址</span>
-                <input id="admin-remote-url" class="input" type="url" value="${escapeHtml(savedRemoteUrl)}" placeholder="${escapeHtml(DEFAULT_REMOTE_URL)}" />
-              </label>
-              <label class="field grow">
-                <span>第二后端口令（留空复用当前口令）</span>
-                <input id="admin-remote-key" class="input" type="password" value="${escapeHtml(savedRemoteKey)}" placeholder="可留空" autocomplete="off" />
-              </label>
-            </div>
-          </div>
-
-          <div class="panel-card" style="margin-top:16px;">
             <h2 class="panel-card-title">配方查询与 AI 重跑</h2>
             <div class="row">
               <input id="admin-char-a" class="input input-char" maxlength="2" placeholder="甲" value="${escapeHtml(this.pendingPairA)}" />
@@ -803,11 +806,7 @@ class AdminStandaloneApp {
           <span style="font-size:12px;color:var(--ink-muted);">四字风味文本：</span>
           <span id="char-flavor-display" class="flavor-display">${escapeHtml(info.flavor || "（尚无风味）")}</span>
           <input id="char-flavor-input" class="input" style="width:130px;height:30px;" maxlength="8" placeholder="输入四字风味" value="${escapeHtml(info.flavor)}" />
-          ${
-            info.discovered
-              ? `<button id="char-flavor-save-btn" class="btn btn-sm btn-jade" type="button">保存风味</button>`
-              : ""
-          }
+          <button id="char-flavor-save-btn" class="btn btn-sm btn-jade" type="button" title="写入上方勾选的全部目标后端（仅对已全服解锁该字的后端生效）">保存风味</button>
           <button id="char-flavor-ai-btn" class="btn btn-sm" type="button">${info.discovered ? "AI 重写并保存" : "AI 试写风味"}</button>
           <span id="char-flavor-msg" class="feedback" style="min-height:auto;"></span>
         </div>
@@ -1107,50 +1106,77 @@ class AdminStandaloneApp {
     cand: AdminReverseCandidate,
     replaceOldPairKey: string | null
   ): Promise<void> {
+    const targets = this.getActiveTargets();
+    if (targets.length === 0) {
+      this.setCharFeedback("请先在顶部勾选至少一个目标后端。", true);
+      return;
+    }
+    if (targets.some((t) => !t.key)) {
+      this.setCharFeedback("所选后端缺少管理员口令。", true);
+      return;
+    }
+
     this.setCharFeedback(
       replaceOldPairKey
-        ? `正在写入「${cand.a} + ${cand.b} → ${info.char}」并删除旧配方「${replaceOldPairKey.replace("|", "+")}」…`
-        : `正在写入隐藏配方「${cand.a} + ${cand.b} → ${info.char}」…`
+        ? `正在向 ${targets.length} 个后端写入「${cand.a} + ${cand.b} → ${info.char}」并删除旧配方「${replaceOldPairKey.replace("|", "+")}」…`
+        : `正在向 ${targets.length} 个后端写入隐藏配方「${cand.a} + ${cand.b} → ${info.char}」…`
     );
-    try {
-      await adminPost<AdminOverrideResponse>(
-        this.primaryBaseUrl,
-        "/api/admin/override",
-        this.adminKey,
-        {
-          a: cand.a,
-          b: cand.b,
-          result: info.char,
-          reason: cand.reason,
-        } satisfies AdminOverrideRequest
-      );
-      if (replaceOldPairKey) {
-        const [oldA, oldB] = replaceOldPairKey.split("|");
-        if (oldA && oldB) {
-          await adminPost<AdminOverrideResponse>(
-            this.primaryBaseUrl,
-            "/api/admin/override",
-            this.adminKey,
-            {
-              a: oldA,
-              b: oldB,
-              result: null,
-              reason: "",
-              deleteRecipe: true,
-            } satisfies AdminOverrideRequest
-          );
+
+    const results = await Promise.allSettled(
+      targets.map(async (t) => {
+        await adminPost<AdminOverrideResponse>(
+          t.baseUrl,
+          "/api/admin/override",
+          t.key,
+          {
+            a: cand.a,
+            b: cand.b,
+            result: info.char,
+            reason: cand.reason,
+          } satisfies AdminOverrideRequest
+        );
+        if (replaceOldPairKey) {
+          const [oldA, oldB] = replaceOldPairKey.split("|");
+          if (oldA && oldB) {
+            await adminPost<AdminOverrideResponse>(
+              t.baseUrl,
+              "/api/admin/override",
+              t.key,
+              {
+                a: oldA,
+                b: oldB,
+                result: null,
+                reason: "",
+                deleteRecipe: true,
+              } satisfies AdminOverrideRequest
+            );
+          }
         }
+        return t.label;
+      })
+    );
+
+    const summaryParts: string[] = [];
+    let anyFailed = false;
+    for (let i = 0; i < results.length; i += 1) {
+      const r = results[i];
+      const label = targets[i].label;
+      if (r.status === "fulfilled") {
+        summaryParts.push(
+          replaceOldPairKey
+            ? `${label}：已替换旧路并写入「${cand.a} + ${cand.b} → ${info.char}」`
+            : `${label}：已写入隐藏配方「${cand.a} + ${cand.b} → ${info.char}」`
+        );
+      } else {
+        anyFailed = true;
+        const msg = r.reason instanceof Error ? r.reason.message : "失败";
+        summaryParts.push(`${label}失败（${msg}）`);
       }
-      await this.refreshVerifyStats();
-      await this.lookupChar(info.char);
-      this.setCharFeedback(
-        replaceOldPairKey
-          ? `已替换旧配方，并将「${cand.a} + ${cand.b} → ${info.char}」写入隐藏预设表（未提前解锁）。`
-          : `已将「${cand.a} + ${cand.b} → ${info.char}」写入隐藏预设表（未提前解锁）。`
-      );
-    } catch (err) {
-      this.setCharFeedback(err instanceof Error ? err.message : "写入失败。", true);
     }
+
+    await this.refreshVerifyStats();
+    await this.lookupChar(info.char, { historyMode: "jump", jumpIndex: this.charHistoryIndex });
+    this.setCharFeedback(summaryParts.join(" ｜ "), anyFailed);
   }
 
   private loadReverseIntoRecipeEditor(
@@ -1181,6 +1207,22 @@ class AdminStandaloneApp {
     const saveBtn = this.el<HTMLButtonElement>("#char-flavor-save-btn");
     const aiBtn = this.el<HTMLButtonElement>("#char-flavor-ai-btn");
 
+    const targets = this.getActiveTargets();
+    if (targets.length === 0) {
+      if (msg) {
+        msg.textContent = "请先在顶部勾选至少一个目标后端。";
+        msg.classList.add("is-error");
+      }
+      return;
+    }
+    if (targets.some((t) => !t.key)) {
+      if (msg) {
+        msg.textContent = "所选后端缺少管理员口令。";
+        msg.classList.add("is-error");
+      }
+      return;
+    }
+
     const flavorText = (input?.value ?? "").trim();
     if (!regenerate && !flavorText) {
       if (msg) {
@@ -1194,25 +1236,100 @@ class AdminStandaloneApp {
     if (aiBtn) aiBtn.disabled = true;
     if (msg) {
       msg.classList.remove("is-error");
-      msg.textContent = regenerate ? "正在请 AI 生成四字风味…" : "正在保存风味…";
+      msg.textContent = regenerate
+        ? "正在请 AI 生成四字风味…"
+        : `正在向 ${targets.length} 个后端保存风味…`;
     }
 
     try {
-      const res = await adminPost<AdminFlavorUpdateResponse>(
-        this.primaryBaseUrl,
-        "/api/admin/flavor",
-        this.adminKey,
-        regenerate ? { char, regenerate: true } : { char, flavor: flavorText }
-      );
-      if (input) input.value = res.flavor;
-      if (res.discovered) {
-        if (display) display.textContent = res.flavor;
-        if (this.currentCharInfo && this.currentCharInfo.char === char) {
-          this.currentCharInfo.flavor = res.flavor;
+      const summaryParts: string[] = [];
+      let anyFailed = false;
+      let resolvedFlavor = flavorText;
+
+      if (regenerate) {
+        // Generate once on the first selected target so all backends receive the exact same 4-char flavor
+        const firstTarget = targets[0];
+        const firstRes = await adminPost<AdminFlavorUpdateResponse>(
+          firstTarget.baseUrl,
+          "/api/admin/flavor",
+          firstTarget.key,
+          { char, regenerate: true }
+        );
+        resolvedFlavor = firstRes.flavor;
+        if (input) input.value = resolvedFlavor;
+        if (firstRes.discovered) {
+          summaryParts.push(`${firstTarget.label}：已更新为「${resolvedFlavor}」`);
+          if (firstTarget.baseUrl === this.primaryBaseUrl) {
+            if (display) display.textContent = resolvedFlavor;
+            if (this.currentCharInfo && this.currentCharInfo.char === char) {
+              this.currentCharInfo.flavor = resolvedFlavor;
+            }
+          }
+        } else {
+          summaryParts.push(`${firstTarget.label}：AI 试写「${resolvedFlavor}」（未全服发现，未写库）`);
         }
-        if (msg) msg.textContent = `已更新「${char}」风味为「${res.flavor}」。`;
-      } else if (msg) {
-        msg.textContent = `AI 试写结果：「${res.flavor}」（该字尚未全服发现，未写库）。`;
+
+        if (targets.length > 1 && resolvedFlavor) {
+          const rest = targets.slice(1);
+          const restResults = await Promise.allSettled(
+            rest.map((t) =>
+              adminPost<AdminFlavorUpdateResponse>(t.baseUrl, "/api/admin/flavor", t.key, {
+                char,
+                flavor: resolvedFlavor,
+              })
+            )
+          );
+          for (let i = 0; i < restResults.length; i += 1) {
+            const r = restResults[i];
+            const t = rest[i];
+            if (r.status === "fulfilled") {
+              summaryParts.push(`${t.label}：已同步为「${r.value.flavor}」`);
+              if (t.baseUrl === this.primaryBaseUrl) {
+                if (display) display.textContent = r.value.flavor;
+                if (this.currentCharInfo && this.currentCharInfo.char === char) {
+                  this.currentCharInfo.flavor = r.value.flavor;
+                }
+              }
+            } else {
+              anyFailed = true;
+              const errText = r.reason instanceof Error ? r.reason.message : "失败";
+              summaryParts.push(`${t.label}失败（${errText}）`);
+            }
+          }
+        }
+      } else {
+        const results = await Promise.allSettled(
+          targets.map((t) =>
+            adminPost<AdminFlavorUpdateResponse>(t.baseUrl, "/api/admin/flavor", t.key, {
+              char,
+              flavor: flavorText,
+            })
+          )
+        );
+        for (let i = 0; i < results.length; i += 1) {
+          const r = results[i];
+          const t = targets[i];
+          if (r.status === "fulfilled") {
+            resolvedFlavor = r.value.flavor;
+            if (input) input.value = resolvedFlavor;
+            if (t.baseUrl === this.primaryBaseUrl) {
+              if (display) display.textContent = resolvedFlavor;
+              if (this.currentCharInfo && this.currentCharInfo.char === char) {
+                this.currentCharInfo.flavor = resolvedFlavor;
+              }
+            }
+            summaryParts.push(`${t.label}：已更新为「${resolvedFlavor}」`);
+          } else {
+            anyFailed = true;
+            const errText = r.reason instanceof Error ? r.reason.message : "失败";
+            summaryParts.push(`${t.label}失败（${errText}）`);
+          }
+        }
+      }
+
+      if (msg) {
+        msg.classList.toggle("is-error", anyFailed);
+        msg.textContent = summaryParts.join(" ｜ ");
       }
     } catch (err) {
       if (msg) {

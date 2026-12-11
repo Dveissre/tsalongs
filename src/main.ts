@@ -23,6 +23,7 @@ import {
   hasExploredPair,
   loadLocalSave,
   markCharRead,
+  mergeSyncedFlavors,
   parseSaveJson,
   persistLocalSave,
   recordDiscovery,
@@ -1105,13 +1106,42 @@ function attachSidebarInteractions(): void {
   });
 }
 
+async function syncLatestFlavorsFromServer(chars: string[]): Promise<void> {
+  if (chars.length === 0) return;
+  try {
+    const serverFlavors = await api.syncFlavors(chars);
+    const merged = mergeSyncedFlavors(save, serverFlavors);
+    if (merged.changed) {
+      save = merged.state;
+      persistLocalSave(save);
+      const detailOpen = document.querySelector("#detail-modal")?.classList.contains("is-open");
+      if (detailOpen && activeDetailChar) {
+        openCharDetail(activeDetailChar, {
+          preserveTreeOpen: detailTreeOpen,
+          historyMode: "refresh",
+        });
+      }
+    }
+  } catch {
+    // Silent best-effort flavor refresh
+  }
+}
+
 async function bootstrapBackend(): Promise<void> {
   try {
     const stats = await api.getStats();
     globalStats = stats;
     connectionState = stats.dailyCapReached ? "capped" : "online";
-    // Pre-warm session token silently so the player's first craft has zero auth overhead
+    if (stats.starterFlavors) {
+      const mergedStarter = mergeSyncedFlavors(save, stats.starterFlavors);
+      if (mergedStarter.changed) {
+        save = mergedStarter.state;
+        persistLocalSave(save);
+      }
+    }
+    // Pre-warm session token & refresh latest flavors for all locally discovered chars
     void api.ensureSession().catch(() => {});
+    void syncLatestFlavorsFromServer(save.discovered);
   } catch {
     connectionState = "offline";
   }
@@ -1470,6 +1500,7 @@ function mountApp(): void {
     renderSidebar();
     renderCanvas();
     updateHeaderStats();
+    void syncLatestFlavorsFromServer(save.discovered);
     document.querySelector("#save-modal")?.classList.remove("is-open");
     showToast("存档已导入", `共恢复 ${save.discovered.length} 字`);
   });

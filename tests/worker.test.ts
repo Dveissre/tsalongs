@@ -10,6 +10,7 @@ import type {
   AdminReverseRerollResponse,
   AdminVerifyResponse,
   CraftResponse,
+  FlavorsResponse,
   SessionResponse,
   StatsResponse,
 } from "../shared/protocol";
@@ -118,6 +119,13 @@ function createMockD1() {
           throw new Error(`Unhandled mock D1 first SQL: ${sql}`);
         },
         async all<T>() {
+          if (sql.includes("SELECT char, flavor FROM discovered_chars WHERE char IN")) {
+            const rows = (bound as string[])
+              .map((ch) => discovered.get(ch))
+              .filter((r): r is NonNullable<typeof r> => Boolean(r))
+              .map((r) => ({ char: r.char, flavor: r.flavor }));
+            return { results: rows as unknown as T[] };
+          }
           if (sql.includes("FROM recipes WHERE result_char IS NOT NULL")) {
             const rows = Array.from(recipes.values()).filter((r) => r.result_char !== null);
             return { results: rows as unknown as T[] };
@@ -1123,5 +1131,41 @@ describe("Worker API integration", () => {
         newDepth: 1,
       },
     ]);
+  });
+
+  it("returns starterFlavors in /api/stats and syncs requested discovered flavors via /api/flavors", async () => {
+    const db = createMockD1();
+    db.discovered.set("金", { char: "金", first_pair_key: null, flavor: "金曰从革", discovered_at: 0 });
+    db.discovered.set("汽", { char: "汽", first_pair_key: "水|火", flavor: "蒸云化雨", discovered_at: 10 });
+    const env = makeEnv(db);
+
+    const statsRes = await handleWorkerRequest(
+      new Request("https://api.example.com/api/stats", {
+        method: "GET",
+        headers: { Origin: "https://dveissre.github.io" },
+      }),
+      env
+    );
+    expect(statsRes.status).toBe(200);
+    const stats = (await statsRes.json()) as StatsResponse;
+    expect(stats.starterFlavors?.["金"]).toBe("金曰从革");
+
+    const flavRes = await handleWorkerRequest(
+      new Request("https://api.example.com/api/flavors", {
+        method: "POST",
+        headers: {
+          Origin: "https://dveissre.github.io",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ chars: ["金", "汽", "未", "非法"] }),
+      }),
+      env
+    );
+    expect(flavRes.status).toBe(200);
+    const flavBody = (await flavRes.json()) as FlavorsResponse;
+    expect(flavBody.flavors).toEqual({
+      金: "金曰从革",
+      汽: "蒸云化雨",
+    });
   });
 });

@@ -8,19 +8,19 @@ export const SAVE_STORAGE_KEY = "tsalongs:save:v1";
 export const SAVE_SCHEMA_VERSION = 1 as const;
 
 export const STARTER_FLAVORS: Readonly<Record<string, string>> = {
-  金: "百炼成器",
-  木: "枝向长风",
-  水: "润物无声",
-  火: "薪尽火传",
-  土: "厚德载物",
+  金: "金曰从革",
+  木: "木曰曲直",
+  水: "水曰润下",
+  火: "火曰炎上",
+  土: "土爰稼穑",
 };
 
-const LEGACY_STARTER_FLAVORS: Readonly<Record<string, string>> = {
-  金: "藏于山川，百炼成器",
-  木: "根入厚土，枝向长风",
-  水: "至柔无形，润物不争",
-  火: "薪尽而传，照夜化形",
-  土: "厚德载物，万物所归",
+const LEGACY_STARTER_FLAVORS: Readonly<Record<string, readonly string[]>> = {
+  金: ["藏于山川，百炼成器", "百炼成器"],
+  木: ["根入厚土，枝向长风", "枝向长风"],
+  水: ["至柔无形，润物不争", "润物无声"],
+  火: ["薪尽而传，照夜化形", "薪尽火传"],
+  土: ["厚德载物，万物所归", "厚德载物"],
 };
 
 export interface LocalRecipeRecord {
@@ -154,6 +154,31 @@ export function hasExploredPair(
   return Boolean(state.recipes[pairKey]) || state.failedPairs.includes(pairKey);
 }
 
+export function mergeSyncedFlavors(
+  state: LocalSaveState,
+  serverFlavors: Record<string, string>,
+  now = Date.now()
+): { state: LocalSaveState; changed: boolean } {
+  const discoveredSet = new Set(state.discovered);
+  let nextFlavors: Record<string, string> | null = null;
+  for (const [ch, raw] of Object.entries(serverFlavors)) {
+    if (!discoveredSet.has(ch) || typeof raw !== "string") continue;
+    const trimmed = raw.trim().slice(0, 32);
+    if (!trimmed || state.flavors[ch] === trimmed) continue;
+    if (!nextFlavors) nextFlavors = { ...state.flavors };
+    nextFlavors[ch] = trimmed;
+  }
+  if (!nextFlavors) return { state, changed: false };
+  return {
+    state: {
+      ...state,
+      flavors: nextFlavors,
+      updatedAt: now,
+    },
+    changed: true,
+  };
+}
+
 export function getRecipesForChar(
   state: LocalSaveState,
   char: string
@@ -213,7 +238,7 @@ export function parseSaveJson(raw: string): LocalSaveState | null {
       for (const [ch, text] of Object.entries(parsed.flavors)) {
         if (isValidTongyongChar(ch) && typeof text === "string" && text.trim()) {
           const trimmed = text.trim();
-          if (LEGACY_STARTER_FLAVORS[ch] === trimmed) {
+          if (LEGACY_STARTER_FLAVORS[ch]?.includes(trimmed)) {
             flavors[ch] = STARTER_FLAVORS[ch];
           } else {
             flavors[ch] = trimmed.slice(0, 32);
@@ -282,7 +307,11 @@ export function persistLocalSave(
   state: LocalSaveState,
   storage: Pick<Storage, "setItem"> = localStorage
 ): void {
-  storage.setItem(SAVE_STORAGE_KEY, JSON.stringify(state));
+  try {
+    storage.setItem(SAVE_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota or private-mode write failures so crafting flow is uninterrupted
+  }
 }
 
 export function exportSaveJson(state: LocalSaveState): string {

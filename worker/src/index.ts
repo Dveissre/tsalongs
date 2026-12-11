@@ -19,6 +19,8 @@ import type {
   ApiErrorResponse,
   CraftRequest,
   CraftResponse,
+  FlavorsRequest,
+  FlavorsResponse,
   SessionRequest,
   SessionResponse,
   StatsResponse,
@@ -204,21 +206,83 @@ async function handleStats(
   const day = getTodayKey(now);
   const dailyCap = parsePositiveInt(env.DAILY_LLM_CAP, 3000);
 
-  const [discoveredRow, recipesRow, usageRow] = await Promise.all([
+  const [discoveredRow, recipesRow, usageRow, starterRows] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM discovered_chars").first<{ cnt: number }>(),
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM recipes").first<{ cnt: number }>(),
     env.DB.prepare("SELECT llm_calls FROM daily_usage WHERE day = ?")
       .bind(day)
       .first<{ llm_calls: number }>(),
+    env.DB.prepare(
+      "SELECT char, flavor FROM discovered_chars WHERE char IN (?, ?, ?, ?, ?)"
+    )
+      .bind(...STARTER_CHARS)
+      .all<{ char: string; flavor?: string }>(),
   ]);
+
+  const starterFlavors: Record<string, string> = {};
+  for (const row of starterRows.results ?? []) {
+    if (row.char && typeof row.flavor === "string" && row.flavor.trim()) {
+      starterFlavors[row.char] = row.flavor.trim();
+    }
+  }
 
   const payload: StatsResponse = {
     starterChars: STARTER_CHARS,
+    starterFlavors,
     totalPool: TONGYONG_TOTAL_COUNT,
     totalDiscovered: Number(discoveredRow?.cnt ?? STARTER_CHARS.length),
     totalRecipes: Number(recipesRow?.cnt ?? 0),
     dailyCapReached: Number(usageRow?.llm_calls ?? 0) >= dailyCap,
   };
+  return jsonResponse(payload, 200, allowOrigin);
+}
+
+async function handleFlavors(
+  request: Request,
+  env: Env,
+  allowOrigin: string | null
+): Promise<Response> {
+  let body: Partial<FlavorsRequest>;
+  try {
+    body = (await request.json()) as Partial<FlavorsRequest>;
+  } catch {
+    return errorResponse("请求体须为 JSON。", "INVALID_REQUEST", 400, allowOrigin);
+  }
+
+  if (!Array.isArray(body?.chars)) {
+    return errorResponse("请提供汉字列表 chars。", "INVALID_REQUEST", 400, allowOrigin);
+  }
+
+  const uniqueChars: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of body.chars) {
+    if (typeof raw !== "string") continue;
+    const ch = raw.trim();
+    if (!isValidTongyongChar(ch) || seen.has(ch)) continue;
+    seen.add(ch);
+    uniqueChars.push(ch);
+    if (uniqueChars.length >= 800) break;
+  }
+
+  const flavors: Record<string, string> = {};
+  // Cloudflare D1 caps bound parameters at 100 per SQL statement; chunk safely at 80.
+  const CHUNK_SIZE = 80;
+  for (let i = 0; i < uniqueChars.length; i += CHUNK_SIZE) {
+    const chunk = uniqueChars.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const res = await env.DB.prepare(
+      `SELECT char, flavor FROM discovered_chars WHERE char IN (${placeholders})`
+    )
+      .bind(...chunk)
+      .all<{ char: string; flavor?: string }>();
+    for (const row of res.results ?? []) {
+      if (row.char && typeof row.flavor === "string" && row.flavor.trim()) {
+        flavors[row.char] = row.flavor.trim();
+      }
+    }
+  }
+
+  const payload: FlavorsResponse = { flavors };
   return jsonResponse(payload, 200, allowOrigin);
 }
 
@@ -1406,6 +1470,9 @@ export async function handleWorkerRequest(
   }
   if (request.method === "GET" && url.pathname === "/api/stats") {
     return handleStats(env, allowOrigin, deps.now());
+  }
+  if (request.method === "POST" && url.pathname === "/api/flavors") {
+    return handleFlavors(request, env, allowOrigin);
   }
   if (request.method === "POST" && url.pathname === "/api/session") {
     return handleSession(request, env, allowOrigin, deps);

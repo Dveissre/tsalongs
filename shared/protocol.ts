@@ -43,10 +43,19 @@ export interface CraftResponse {
 
 export interface StatsResponse {
   starterChars: readonly string[];
+  starterFlavors?: Record<string, string>;
   totalPool: number;
   totalDiscovered: number;
   totalRecipes: number;
   dailyCapReached: boolean;
+}
+
+export interface FlavorsRequest {
+  chars: string[];
+}
+
+export interface FlavorsResponse {
+  flavors: Record<string, string>;
 }
 
 export interface AdminLookupResponse {

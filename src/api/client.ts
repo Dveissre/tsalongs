@@ -3,6 +3,8 @@ import type {
   ApiErrorResponse,
   CraftRequest,
   CraftResponse,
+  FlavorsRequest,
+  FlavorsResponse,
   SessionRequest,
   SessionResponse,
   StatsResponse,
@@ -84,6 +86,27 @@ export class TsalongsApiClient {
       );
     }
     return data;
+  }
+
+  async syncFlavors(chars: string[]): Promise<Record<string, string>> {
+    const merged: Record<string, string> = {};
+    const CHUNK = 400;
+    for (let i = 0; i < chars.length; i += CHUNK) {
+      const slice = chars.slice(i, i + CHUNK);
+      if (slice.length === 0) continue;
+      const body: FlavorsRequest = { chars: slice };
+      const res = await fetch(this.url("/api/flavors"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) break;
+      const data = (await res.json().catch(() => null)) as FlavorsResponse | null;
+      if (data && data.flavors && typeof data.flavors === "object") {
+        Object.assign(merged, data.flavors);
+      }
+    }
+    return merged;
   }
 
   async craft(a: string, b: string): Promise<CraftResponse> {

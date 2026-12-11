@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  STARTER_FLAVORS,
   createInitialSaveState,
   exportSaveJson,
   hasExploredPair,
   markCharRead,
+  mergeSyncedFlavors,
   parseSaveJson,
   recordDiscovery,
   recordFailedPair,
@@ -72,5 +74,21 @@ describe("local storage state", () => {
   it("rejects corrupted or wrong-version save payloads", () => {
     expect(parseSaveJson("{bad")).toBeNull();
     expect(parseSaveJson(JSON.stringify({ version: 99 }))).toBeNull();
+  });
+
+  it("upgrades legacy starter flavors and merges server-synced flavors for discovered chars only", () => {
+    const legacy = createInitialSaveState(1000);
+    legacy.flavors["金"] = "百炼成器";
+    const parsed = parseSaveJson(JSON.stringify(legacy));
+    expect(parsed?.flavors["金"]).toBe(STARTER_FLAVORS["金"]);
+
+    const synced = mergeSyncedFlavors(parsed!, {
+      金: "金曰从革",
+      木: "新木风味",
+      未: "未解锁不写入",
+    });
+    expect(synced.changed).toBe(true);
+    expect(synced.state.flavors["木"]).toBe("新木风味");
+    expect(synced.state.flavors["未"]).toBeUndefined();
   });
 });
